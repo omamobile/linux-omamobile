@@ -40,6 +40,7 @@
 #define ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2	0x00010DA3
 #define ASM_SESSION_CMD_RUN_V2			0x00010DAA
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V2	0x00010DA5
+#define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V3	0x00010DDC
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4	0x0001320C
 #define ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5	0x00013222
 /* ADSP ASM service API version at which the V5 PCM media format is supported */
@@ -103,7 +104,10 @@ struct asm_multi_channel_pcm_fmt_blk_v2 {
 	u8 channel_mapping[PCM_MAX_NUM_CHANNEL];
 } __packed;
 
-/* Note: in V4 the channel map precedes endianness/mode (unlike V5) */
+/*
+ * Note: in V4 the channel map precedes endianness/mode (unlike V5).
+ * V3 is the same, but ends after the channel map.
+ */
 struct asm_multi_channel_pcm_fmt_blk_v4 {
 	struct asm_data_cmd_media_fmt_update_v2 fmt_blk;
 	u16 num_channels;
@@ -220,7 +224,10 @@ struct asm_multi_channel_pcm_enc_cfg_v2 {
 	uint8_t   channel_mapping[8];
 } __packed;
 
-/* Note: in V4 the channel map precedes endianness/mode (unlike V5) */
+/*
+ * Note: in V4 the channel map precedes endianness/mode (unlike V5).
+ * V3 is the same, but ends after the channel map.
+ */
 struct asm_multi_channel_pcm_enc_cfg_v4 {
 	struct asm_stream_cmd_set_encdec_param encdec;
 	struct asm_enc_cfg_blk_param_v2 encblk;
@@ -967,17 +974,36 @@ err:
 }
 
 /*
- * Both the V4 and V5 multichannel PCM media formats carry the sample word size
+ * The V3, V4 and V5 multichannel PCM media formats carry the sample word size
  * needed to describe e.g. 24-bit samples held in a 32-bit word. V5 is only
- * understood by newer ADSP firmware (ASM API version >= 2); everything else -
- * including when the version query is unsupported and ainfo is left zeroed -
- * uses V4, which the QDSP6 firmware has supported since its introduction. (The
- * old V2 format, which lacks the word size, is no longer used for playback.)
+ * understood by newer ADSP firmware (ASM API version >= 2). Firmware which
+ * doesn't report the framework version (e.g. MSM8996) numbers its services
+ * differently and supports neither V4 nor V5.
  */
-static bool q6asm_pcm_fmt_v5_supported(struct audio_client *ac)
+static u32 q6asm_pcm_fmt_id(struct audio_client *ac)
 {
-	return ac->q6asm->ainfo.api_version >= ADSP_ASM_API_VERSION_V2;
+	struct q6core_svc_api_info *ainfo = &ac->q6asm->ainfo;
+
+	if (!ainfo->is_fwk_version)
+		return ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V3;
+
+	if (ainfo->api_version >= ADSP_ASM_API_VERSION_V2)
+		return ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5;
+
+	return ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4;
 }
+
+/**
+ * q6asm_is_pcm_32bit_supported() - Check if the firmware accepts 32-bit samples
+ * @ac: audio client pointer
+ *
+ * Return: true if 32-bit PCM streams can be opened
+ */
+bool q6asm_is_pcm_32bit_supported(struct audio_client *ac)
+{
+	return q6asm_pcm_fmt_id(ac) != ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V3;
+}
+EXPORT_SYMBOL_GPL(q6asm_is_pcm_32bit_supported);
 
 /**
  * q6asm_open_write() - Open audio client for writing
@@ -1022,9 +1048,7 @@ int q6asm_open_write(struct audio_client *ac, uint32_t stream_id,
 		open->dec_fmt_id = ASM_MEDIA_FMT_MP3;
 		break;
 	case FORMAT_LINEAR_PCM:
-		open->dec_fmt_id = q6asm_pcm_fmt_v5_supported(ac) ?
-			ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5 :
-			ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4;
+		open->dec_fmt_id = q6asm_pcm_fmt_id(ac);
 		break;
 	case SND_AUDIOCODEC_FLAC:
 		open->dec_fmt_id = ASM_MEDIA_FMT_FLAC;
@@ -1158,13 +1182,20 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 					  uint16_t bits_per_sample,
 					  uint16_t sample_word_size)
 {
-	bool use_v5 = q6asm_pcm_fmt_v5_supported(ac);
+	u32 fmt_id = q6asm_pcm_fmt_id(ac);
+	bool use_v5 = fmt_id == ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5;
 	struct asm_multi_channel_pcm_fmt_blk_v5 *fmt_v5;
 	struct asm_multi_channel_pcm_fmt_blk_v4 *fmt_v4;
 	struct apr_pkt *pkt;
 	u8 *channel_mapping;
-	int pkt_size = APR_HDR_SIZE +
-		       (use_v5 ? sizeof(*fmt_v5) : sizeof(*fmt_v4));
+	int pkt_size = APR_HDR_SIZE;
+
+	if (use_v5)
+		pkt_size += sizeof(*fmt_v5);
+	else if (fmt_id == ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4)
+		pkt_size += sizeof(*fmt_v4);
+	else
+		pkt_size += offsetof(typeof(*fmt_v4), endianness);
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -1175,8 +1206,8 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 	q6asm_add_hdr(ac, &pkt->hdr, pkt_size, true, stream_id);
 	pkt->hdr.opcode = ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2;
 
-	dev_dbg(ac->dev, "%s: fmt=%s rate=%u ch=%u bps=%u word=%u (asm api %u)\n",
-		__func__, use_v5 ? "V5" : "V4", rate, channels,
+	dev_dbg(ac->dev, "%s: fmt=%#x rate=%u ch=%u bps=%u word=%u (asm api %u)\n",
+		__func__, fmt_id, rate, channels,
 		bits_per_sample, sample_word_size, ac->q6asm->ainfo.api_version);
 
 	/*
@@ -1199,14 +1230,13 @@ int q6asm_media_format_block_multi_ch_pcm(struct audio_client *ac,
 		channel_mapping = fmt_v5->channel_mapping;
 	} else {
 		fmt_v4 = p + APR_HDR_SIZE;
-		fmt_v4->fmt_blk.fmt_blk_size = sizeof(*fmt_v4) -
+		fmt_v4->fmt_blk.fmt_blk_size = pkt_size - APR_HDR_SIZE -
 					       sizeof(fmt_v4->fmt_blk);
 		fmt_v4->num_channels = channels;
 		fmt_v4->bits_per_sample = bits_per_sample;
 		fmt_v4->sample_rate = rate;
 		fmt_v4->is_signed = 1;
 		fmt_v4->sample_word_size = sample_word_size;
-		fmt_v4->mode = 0;	/* default Q-factor per bps/word_size */
 		channel_mapping = fmt_v4->channel_mapping;
 	}
 
@@ -1457,14 +1487,21 @@ int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 					 uint16_t bits_per_sample,
 					 uint16_t sample_word_size)
 {
-	bool use_v5 = q6asm_pcm_fmt_v5_supported(ac);
+	u32 fmt_id = q6asm_pcm_fmt_id(ac);
+	bool use_v5 = fmt_id == ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5;
 	struct asm_multi_channel_pcm_enc_cfg_v5 *enc_v5;
 	struct asm_multi_channel_pcm_enc_cfg_v4 *enc_v4;
 	struct apr_pkt *pkt;
 	u8 *channel_mapping;
 	u32 frames_per_buf = 0;
-	int pkt_size = APR_HDR_SIZE +
-		       (use_v5 ? sizeof(*enc_v5) : sizeof(*enc_v4));
+	int pkt_size = APR_HDR_SIZE;
+
+	if (use_v5)
+		pkt_size += sizeof(*enc_v5);
+	else if (fmt_id == ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4)
+		pkt_size += sizeof(*enc_v4);
+	else
+		pkt_size += offsetof(typeof(*enc_v4), endianness);
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
 	if (!p)
@@ -1491,7 +1528,7 @@ int q6asm_enc_cfg_blk_pcm_format_support(struct audio_client *ac,
 	} else {
 		enc_v4 = p + APR_HDR_SIZE;
 		enc_v4->encdec.param_id = ASM_PARAM_ID_ENCDEC_ENC_CFG_BLK_V2;
-		enc_v4->encdec.param_size = sizeof(*enc_v4) -
+		enc_v4->encdec.param_size = pkt_size - APR_HDR_SIZE -
 					    sizeof(enc_v4->encdec);
 		enc_v4->encblk.frames_per_buf = frames_per_buf;
 		enc_v4->encblk.enc_cfg_blk_size = enc_v4->encdec.param_size -
@@ -1595,9 +1632,7 @@ static int __q6asm_open_read(struct audio_client *ac, uint32_t stream_id,
 	switch (format) {
 	case FORMAT_LINEAR_PCM:
 		open->mode_flags |= 0x00;
-		open->enc_cfg_id = q6asm_pcm_fmt_v5_supported(ac) ?
-			ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5 :
-			ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V4;
+		open->enc_cfg_id = q6asm_pcm_fmt_id(ac);
 		break;
 	default:
 		pr_err("Invalid format[%d]\n", format);

@@ -452,6 +452,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 								ret);
 	}
 
+	if (!q6asm_is_pcm_32bit_supported(prtd->audio_client)) {
+		ret = snd_pcm_hw_constraint_mask64(runtime,
+						   SNDRV_PCM_HW_PARAM_FORMAT,
+						   SNDRV_PCM_FMTBIT_S16_LE |
+						   SNDRV_PCM_FMTBIT_S24_3LE);
+		if (ret < 0)
+			dev_err(dev, "constraint for format ret = %d\n", ret);
+	}
+
 	runtime->private_data = prtd;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {

@@ -15,6 +15,9 @@ description:
   probe stub; it identifies the chip and powers the rails, and streaming
   waits for a register-list loader.
 
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
 properties:
   compatible:
     const: samsung,s5kjn1s
@@ -68,7 +71,7 @@ required:
   - dovdd-supply
   - port
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |

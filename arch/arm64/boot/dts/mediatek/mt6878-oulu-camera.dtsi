@@ -423,6 +423,7 @@
 		avdd-supply = <&cam_rt_avdd_ldo>;
 		dvdd-supply = <&cam_rt_dvdd_ldo>;
 		dovdd-supply = <&cam_iovdd_ldo>;
+		lens-focus = <&camera_ois_tele>;
 		status = "disabled";
 
 		port {
@@ -435,7 +436,11 @@
 		};
 	};
 
-	/* Tele OIS: Dongwoon DW9784, firmware loaded from the user's firmware */
+	/*
+	 * Tele OIS + AF: Dongwoon DW9784. The driver boots the controller's
+	 * factory-flashed DSP firmware and exposes the 12-bit AF target; it
+	 * does not upload firmware-name to MTP flash.
+	 */
 	camera_ois_tele: camera-ois-tele@2a {
 		compatible = "mediatek,mot-tele-dw9784";
 		reg = <0x2a>;

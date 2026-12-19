@@ -8,6 +8,7 @@ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
 obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
 obj-$(CONFIG_MTK_WIFI_DMA_POOL) += mtk-wifi-dma.o
 obj-$(CONFIG_MTK_CONNSYS) += mtk-connsys.o
+obj-$(CONFIG_MTK_CONNSYS_GNSS) += mtk-connsys-gnss.o
 obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
 obj-$(CONFIG_MTK_MMSYS) += mtk-mutex.o
 obj-$(CONFIG_MTK_SVS) += mtk-svs.o

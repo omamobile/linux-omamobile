@@ -43,6 +43,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <linux/units.h>
 
 #include <media/v4l2-cci.h>
 #include <media/v4l2-ctrls.h>
@@ -73,6 +74,7 @@
 /* Analogue gain is the raw 12-bit register code; the data file narrows it */
 #define IMX896_AGAIN_MIN		0x0000
 #define IMX896_AGAIN_MAX		0x3fff
+#define IMX896_MCLK_FREQ		(24 * HZ_PER_MHZ)
 #define IMX896_DGTL_GAIN_MIN		0x0100
 #define IMX896_DGTL_GAIN_MAX		0x0fff
 #define IMX896_DGTL_GAIN_DEFAULT	0x0100
@@ -1260,6 +1262,9 @@ static int imx896_probe(struct i2c_client *client)
 	s->mclk = devm_clk_get(dev, NULL);
 	if (IS_ERR(s->mclk))
 		return dev_err_probe(dev, PTR_ERR(s->mclk), "mclk\n");
+	ret = clk_set_rate(s->mclk, IMX896_MCLK_FREQ);
+	if (ret)
+		return dev_err_probe(dev, ret, "mclk rate\n");
 
 	s->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(s->reset))

@@ -106,6 +106,12 @@
 		mdla-coredump-buf-sz = <0x0>;
 		mvpu-coredump-buf-sz = <0x0>;
 		mvpu-sec-coredump-buf-sz = <0x0>;
+		/*
+		 * The APU IOMMU shares the APU power rail, so keep the stock
+		 * APU_CODE domain attached. Its bank0/protected-bank setup is
+		 * deferred by mtk_iommu_attach_device() until runtime resume
+		 * after APU top power-on.
+		 */
 		dma-ranges = <0x0 0x0 0x0 0x0 0x1 0x0>;
 		iommus = <&apu_iommu M4U_L42_P1_APU_CODE>;
 		status = "disabled";

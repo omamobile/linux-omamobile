@@ -481,7 +481,7 @@ static int s5kjns_probe(struct i2c_client *client)
 		return -ENODEV;
 
 	v4l2_i2c_subdev_init(&s->sd, client, &s5kjns_subdev_ops);
-	v4l2_i2c_subdev_set_name(&s->sd, client, "s5kjns", NULL);
+	v4l2_i2c_subdev_set_name(&s->sd, client, s->var->name, NULL);
 	s->sd.internal_ops = &s5kjns_internal_ops;
 
 	s->regmap = devm_cci_regmap_init_i2c(client, 16);

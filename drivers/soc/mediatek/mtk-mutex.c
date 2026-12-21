@@ -924,6 +924,10 @@ void mtk_mutex_put(struct mtk_mutex *mutex)
 }
 EXPORT_SYMBOL_GPL(mtk_mutex_put);
 
+static bool mt6878_clear_stale_mod;
+module_param_named(clear_stale_mod, mt6878_clear_stale_mod, bool, 0644);
+MODULE_PARM_DESC(clear_stale_mod, "clear stale DISP mutex MOD bits before adding pipeline components");
+
 int mtk_mutex_prepare(struct mtk_mutex *mutex)
 {
 	struct mtk_mutex_ctx *mtx = container_of(mutex, struct mtk_mutex_ctx,
@@ -935,15 +939,19 @@ int mtk_mutex_prepare(struct mtk_mutex *mutex)
 		return ret;
 
 	/*
-	 * The bootloader leaves stale component bits in the mutex MOD
-	 * registers. A MediaTek display mutex synchronises every component
-	 * listed in MOD, so a phantom component that is not clocked stalls
-	 * the frame forever. Start from a clean slate before the pipeline
-	 * adds its own components.
+	 * The bootloader may leave stale component bits in the mutex MOD
+	 * registers; a phantom component that is not clocked stalls the
+	 * frame. This is opt-in and limited to the MT6878 display mutex:
+	 * other SoCs have not needed it, and the MT6878 pipeline including
+	 * DSI0 MOD bit 25 is re-added by mtk_mutex_add_comp().
 	 */
-	writel_relaxed(0, mtx->regs + DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
-	writel_relaxed(0, mtx->regs +
-		       mtx->data->mutex_mod1_reg + 0x20 * mutex->id);
+	if (mt6878_clear_stale_mod &&
+	    mtx->data == &mt6878_mutex_driver_data) {
+		writel_relaxed(0, mtx->regs +
+			       DISP_REG_MUTEX_MOD(mtx, 0, mutex->id));
+		writel_relaxed(0, mtx->regs +
+			       mtx->data->mutex_mod1_reg + 0x20 * mutex->id);
+	}
 
 	return 0;
 }

@@ -514,11 +514,29 @@ static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_overrun_cnt) ==
 static_assert(offsetof(struct pvr_laguna_fwif_hwrinfobuf, dm_rejected_cnt) ==
 	      PVR_LAGUNA_HWRINFOBUF_REJECTED_OFF);
 
+/*
+ * DDK 25.3 Volcanic indirect FreeListState header (32 B at free-list start)
+ * and PFN table offset (256 B = 0x100, two 128 B Volcanic SLC cache lines).
+ */
+#define PVR_LAGUNA_FREELIST_STATE_SIZE		32U
+#define PVR_LAGUNA_FREELIST_PFN_OFFSET		256U
+#define PVR_LAGUNA_FREELIST_ALIGN_BYTES		128U
+
+struct pvr_laguna_fwif_freelist_state {
+	u64 current_dev_addr;
+	u32 current_stack_top;
+	u32 reserved[5];
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_freelist_state) ==
+	      PVR_LAGUNA_FREELIST_STATE_SIZE);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist_state, current_dev_addr) == 0x00);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist_state, current_stack_top) == 0x08);
+
 /* DDK 25.3 Volcanic RGXFWIF_FREELIST (72 bytes, verified against RGXCreateFreeList). */
 struct pvr_laguna_fwif_freelist {
-	u64 freelist_dev_addr;
-	u64 current_dev_addr;
-	u64 current_stack_top;
+	u64 base_dev_addr;
+	u64 freelist_state_dev_addr;
+	u64 reserved_10;
 	u32 max_pages;
 	u32 grow_pages;
 	u32 current_pages;
@@ -534,6 +552,9 @@ struct pvr_laguna_fwif_freelist {
 	u64 cleanup_state;
 } __aligned(8);
 static_assert(sizeof(struct pvr_laguna_fwif_freelist) == 72);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, base_dev_addr) == 0x00);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, freelist_state_dev_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_freelist, reserved_10) == 0x10);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, max_pages) == 0x18);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, freelist_id) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_freelist, ready_pages) == 0x34);

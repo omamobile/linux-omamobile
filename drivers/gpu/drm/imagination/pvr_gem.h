@@ -13,6 +13,7 @@
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_mm.h>
 
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/const.h>
@@ -78,6 +79,21 @@ struct pvr_file;
 #define PVR_BO_FW_FLAGS_DEVICE_UNCACHED DRM_PVR_BO_BYPASS_DEVICE_CACHE
 
 /**
+ * enum pvr_gem_pm_role - Exclusive kernel-written PM role of a GEM object.
+ * @PVR_GEM_PM_ROLE_NONE: No exclusive PM role assigned yet.
+ * @PVR_GEM_PM_ROLE_FREE_LIST: Bound to a PM free list (holds PFNs).
+ * @PVR_GEM_PM_ROLE_PM_RENDER_STATE: Initialized as a Laguna PMRenderStateBuffer.
+ *
+ * Prevents userspace from aliasing a Laguna PMRenderStateBuffer onto a
+ * protected free-list BO (which would overwrite kernel-managed PFNs).
+ */
+enum pvr_gem_pm_role {
+	PVR_GEM_PM_ROLE_NONE = 0,
+	PVR_GEM_PM_ROLE_FREE_LIST,
+	PVR_GEM_PM_ROLE_PM_RENDER_STATE,
+};
+
+/**
  * struct pvr_gem_object - powervr-specific wrapper for &struct drm_gem_object
  */
 struct pvr_gem_object {
@@ -102,6 +118,8 @@ struct pvr_gem_object {
 	 */
 	u64 flags;
 
+	/** @pm_role: Exclusive PM buffer role (&enum pvr_gem_pm_role). */
+	atomic_t pm_role;
 };
 
 static_assert(offsetof(struct pvr_gem_object, base) == 0,
@@ -126,6 +144,21 @@ int pvr_gem_object_into_handle(struct pvr_gem_object *pvr_obj,
 			       struct pvr_file *pvr_file, u32 *handle);
 struct pvr_gem_object *pvr_gem_object_from_handle(struct pvr_file *pvr_file,
 						  u32 handle);
+
+static __always_inline bool
+pvr_gem_object_claim_pm_role(struct pvr_gem_object *pvr_obj,
+			     enum pvr_gem_pm_role role)
+{
+	int cur = atomic_read(&pvr_obj->pm_role);
+
+	if (cur == role)
+		return true;
+	if (cur != PVR_GEM_PM_ROLE_NONE)
+		return false;
+
+	return atomic_cmpxchg(&pvr_obj->pm_role, PVR_GEM_PM_ROLE_NONE, role) ==
+	       PVR_GEM_PM_ROLE_NONE;
+}
 
 static __always_inline struct sg_table *
 pvr_gem_object_get_pages_sgt(struct pvr_gem_object *pvr_obj)

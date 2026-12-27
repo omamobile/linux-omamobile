@@ -865,6 +865,22 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 		return err;
 	}
 
+	{
+		bool is_malibu = of_device_is_compatible(drm_dev->dev->of_node,
+							 "google,mbu-gpu");
+
+		if (!pvr_laguna_fw_abi_supported(is_malibu,
+						 parsed.abi_version)) {
+			drm_err(drm_dev,
+				"unsupported signed firmware ABI %#x in %s (expected %#x)\n",
+				parsed.abi_version, PVR_LAGUNA_SIGNED_FW_NAME,
+				is_malibu ? PVR_MALIBU_FW_ABI_VERSION :
+					    PVR_LAGUNA_FW_ABI_VERSION);
+			release_firmware(fw);
+			return -EINVAL;
+		}
+	}
+
 	laguna->fw_hdr_file_off = parsed.hdr_file_off;
 	laguna->fw_hdr_size = parsed.hdr_size;
 	laguna->fw_hdr_magic_off = parsed.hdr_magic_off;

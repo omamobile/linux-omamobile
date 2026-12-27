@@ -68,6 +68,8 @@ struct tipc_chan;
 #define PVR_LAGUNA_FW_FOOTER_MAGIC		0x1BADD00DU
 #define PVR_LAGUNA_FW_FOOTER_VERSION		0U
 #define PVR_LAGUNA_FW_FOOTER_MAX_PA_RANGES	64U
+#define PVR_LAGUNA_FW_ABI_VERSION		0x21U
+#define PVR_MALIBU_FW_ABI_VERSION		0x29U
 
 /* Trusty IPC port and TF-A EL3 SMC_OEM_GPU_CONTROL ABI. */
 #define PVR_LAGUNA_TRUSTY_GPU_PORT		"com.android.trusty.pixel_gpu"
@@ -233,6 +235,13 @@ struct pvr_laguna_data {
 
 	struct pvr_laguna_tz tz;
 };
+
+/* Accepted signed firmware ABI per SoC variant; 0 means unreported. */
+static inline bool pvr_laguna_fw_abi_supported(bool is_malibu, u32 abi)
+{
+	return !abi || abi == (is_malibu ? PVR_MALIBU_FW_ABI_VERSION :
+					   PVR_LAGUNA_FW_ABI_VERSION);
+}
 
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;
 

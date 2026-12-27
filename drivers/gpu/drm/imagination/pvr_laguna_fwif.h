@@ -691,6 +691,116 @@ static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fbc_state_id_mask) =
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, fw_mem_ctx_flags) == 0x28);
 static_assert(offsetof(struct pvr_laguna_fwif_fwmemcontext, pc_pm_dev_paddr) == 0x38);
 
+/* DDK 25.3 Volcanic 3D context-state & HWRTDATA offsets/sizes. */
+#define PVR_LAGUNA_TACTX_STATE_SIZE		64U
+#define PVR_LAGUNA_3DCTX_STATE_HDR_SIZE		8U
+#define PVR_LAGUNA_HWRTDATA_CLEANUP_STATE_OFF	0xc0U
+#define PVR_LAGUNA_HWRTDATA_FLAG_INIT		BIT(12)
+
+/* DDK 25.3 Volcanic per-RT PM render-state buffer (184 B = 0xB8). */
+struct pvr_laguna_fwif_pm_render_state {
+	u64 reserved_00;
+	u64 pm_mlist_dev_addr;
+	u64 reserved_10;
+	u64 rgn_header_dev_addr;
+	u8 reserved_20[0x98];
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_pm_render_state) == 0xb8);
+static_assert(offsetof(struct pvr_laguna_fwif_pm_render_state, pm_mlist_dev_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_pm_render_state, rgn_header_dev_addr) == 0x18);
+
+/* DDK 25.3 Volcanic RGXFWIF_HWRTDATA (256 B = 0x100, cached FW alloc = 0). */
+struct pvr_laguna_fwif_hwrtdata {
+	u8 pm_header[0x50];
+	u64 pm_render_state_dev_addr;
+	u32 freelists_fw_addr[2];
+	u32 state;
+	u32 list_type;
+	u8 partial_rendered;
+	u8 pad_69[3];
+	u32 hwrt_data_flags;
+	u64 reserved_70;
+	u32 owner_pid;
+	u32 pad_7c;
+	u64 rtc_dev_addr;
+	u32 rta_ctl;
+	u32 max_rts;
+	u64 reserved_90;
+	u64 tail_ptrs_dev_addr;
+	u8 reserved_a0[0x20];
+	u32 cleanup_state[2];
+	u8 reserved_c8[0x38];
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_hwrtdata) == 0x100);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, pm_render_state_dev_addr) == 0x50);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, freelists_fw_addr) == 0x58);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, state) == 0x60);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, list_type) == 0x64);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, partial_rendered) == 0x68);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, hwrt_data_flags) == 0x6c);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, owner_pid) == 0x78);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rtc_dev_addr) == 0x80);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, rta_ctl) == 0x88);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, max_rts) == 0x8c);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, tail_ptrs_dev_addr) == 0x98);
+static_assert(offsetof(struct pvr_laguna_fwif_hwrtdata, cleanup_state) ==
+	      PVR_LAGUNA_HWRTDATA_CLEANUP_STATE_OFF);
+
+/* DDK 25.3 Volcanic RGXFWIF_TACTX_STATE (64 B, cached FW alloc). */
+struct pvr_laguna_fwif_tactx_state {
+	u64 vdm_call_stack_pointer;
+	u64 vdm_call_stack_pointer_init;
+	u8 reserved_10[48];
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_tactx_state) == PVR_LAGUNA_TACTX_STATE_SIZE);
+static_assert(offsetof(struct pvr_laguna_fwif_tactx_state, vdm_call_stack_pointer_init) == 0x08);
+
+/*
+ * DDK 25.3 Volcanic RGXFWIF_STATIC_RENDERCONTEXT_STATE (248 B).
+ * Firmware indexes two 112-byte (0x70) register sets (14 qwords each,
+ * 224 B total, 0 trailing pad after geom_state[2]).
+ */
+struct pvr_laguna_fwif_geom_regs_cswitch {
+	u64 vdm_context_state_base_addr;
+	u64 vdm_context_state_resume_addr;
+	u64 ta_context_state_base_addr;
+	struct {
+		u64 vdm_context_store_task0;
+		u64 vdm_context_store_task1;
+		u64 vdm_context_store_task2;
+		u64 vdm_context_resume_task0;
+		u64 vdm_context_resume_task1;
+		u64 vdm_context_resume_task2;
+		u64 vdm_context_store_task3;
+		u64 vdm_context_store_task4;
+		u64 vdm_context_resume_task3;
+		u64 vdm_context_resume_task4;
+		u64 reserved_50[4];
+	} geom_state[2];
+} __aligned(8);
+static_assert(sizeof(((struct pvr_laguna_fwif_geom_regs_cswitch *)0)->geom_state[0]) == 0x70);
+static_assert(offsetof(struct pvr_laguna_fwif_geom_regs_cswitch, geom_state[1]) == 0x88);
+static_assert(sizeof(struct pvr_laguna_fwif_geom_regs_cswitch) == 248);
+static_assert(offsetof(struct pvr_laguna_fwif_geom_regs_cswitch,
+		       vdm_context_state_base_addr) == 0x00);
+static_assert(offsetof(struct pvr_laguna_fwif_geom_regs_cswitch,
+		       vdm_context_state_resume_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_geom_regs_cswitch,
+		       ta_context_state_base_addr) == 0x10);
+
+/* DDK 25.3 Volcanic 3D/frag render-context static state (+0x2d8 in FWRENDERCONTEXT). */
+struct pvr_laguna_fwif_frag_regs_cswitch {
+	u64 reserved_00;
+	u64 context_state_3d_base_addr;
+	u64 context_state_3d_aux_addr;
+	u8 reserved_18[96];
+} __aligned(8);
+static_assert(sizeof(struct pvr_laguna_fwif_frag_regs_cswitch) == 120);
+static_assert(offsetof(struct pvr_laguna_fwif_frag_regs_cswitch,
+		       context_state_3d_base_addr) == 0x08);
+static_assert(offsetof(struct pvr_laguna_fwif_frag_regs_cswitch,
+		       context_state_3d_aux_addr) == 0x10);
+
 /* DDK 25.3 Volcanic RGXFWIF_COMPUTECTX_STATE. */
 struct pvr_laguna_fwif_computectx_state {
 	u32 ctx_state_flags;

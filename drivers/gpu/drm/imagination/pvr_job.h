@@ -84,6 +84,12 @@ struct pvr_job {
 	struct pvr_hwrt_data *hwrt;
 
 	/**
+	 * @laguna_zls_words: Optional 24-byte Volcanic ZLS trailer carried
+	 * after the main fragment command stream on Laguna.
+	 */
+	u64 laguna_zls_words[3];
+
+	/**
 	 * @has_pm_ref: True if the job has a power ref, thus forcing the GPU to stay on until
 	 * the job is done.
 	 */

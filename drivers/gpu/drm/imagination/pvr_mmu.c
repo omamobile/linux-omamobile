@@ -789,8 +789,10 @@ pvr_page_flags_raw_create(struct pvr_device *pvr_dev, bool read_only,
 
 	if (PVR_HAS_FEATURE(pvr_dev, mmu_version) &&
 	    pvr_dev->features.mmu_version >= 4) {
-		u64 axcache = slc_bypass ? VOLCANIC_MMUCTRL_AXCACHE_UNCACHED :
-					   VOLCANIC_MMUCTRL_AXCACHE_CACHED;
+		u64 axcache = pvr_dev->laguna ?
+			VOLCANIC_MMUCTRL_AXCACHE_CACHED :
+			(slc_bypass ? VOLCANIC_MMUCTRL_AXCACHE_UNCACHED :
+				      VOLCANIC_MMUCTRL_AXCACHE_CACHED);
 
 		/*
 		 * MMUv4 replaces Rogue's bit 3 SLC_BYPASS_CTRL with the 4-bit

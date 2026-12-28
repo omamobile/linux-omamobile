@@ -58,6 +58,7 @@
 #include <linux/sched.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/sprintf.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -137,6 +138,12 @@ struct pvr_laguna_fw_info_hdr {
 	__le64 bvnc;
 	__le32 fw_page_size;
 	__le32 flags;
+} __packed;
+
+struct pvr_laguna_fw_info_v2_ext {
+	__le16 fw_version_major;
+	__le16 fw_version_minor;
+	__le32 fw_version_build;
 } __packed;
 
 struct pvr_laguna_fw_layout_entry {
@@ -566,6 +573,10 @@ struct pvr_laguna_fw_parsed {
 	u32 body_file_off;
 	u32 body_size;
 	u32 abi_version;
+	u16 ddk_major;
+	u16 ddk_minor;
+	u32 ddk_build;
+	bool ddk_valid;
 	u32 code_alloc_size;
 	u32 data_alloc_size;
 	u32 rodata_alloc_size;
@@ -626,7 +637,7 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 				      struct pvr_laguna_fw_parsed *out)
 {
 	struct pvr_laguna_fw_info_hdr info;
-	u32 hdr_len, entry_num, entry_size;
+	u32 info_version, hdr_len, entry_num, entry_size;
 	u64 code_sz = 0, data_sz = 0, rodata_sz = 0;
 	u64 coremem_code_sz = 0, coremem_data_sz = 0;
 	u64 code_alloc, data_alloc, rodata_alloc;
@@ -641,7 +652,8 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 	trailer = body + body_size - PVR_LAGUNA_FW_BLOCK_SIZE;
 	memcpy(&info, trailer, sizeof(info));
 
-	if (le32_to_cpu(info.info_version) == 0)
+	info_version = le32_to_cpu(info.info_version);
+	if (!info_version)
 		return -EINVAL;
 
 	hdr_len = le32_to_cpu(info.header_len);
@@ -653,6 +665,19 @@ static int pvr_laguna_parse_fw_layout(const u8 *body, u32 body_size,
 	    entry_num == 0 || entry_num > PVR_LAGUNA_FW_LAYOUT_MAX_ENTRIES ||
 	    (u64)hdr_len + (u64)entry_num * entry_size > PVR_LAGUNA_FW_BLOCK_SIZE)
 		return -EINVAL;
+
+	if (info_version >= 2) {
+		struct pvr_laguna_fw_info_v2_ext ext;
+
+		if (hdr_len < sizeof(info) + sizeof(ext))
+			return -EINVAL;
+
+		memcpy(&ext, trailer + sizeof(info), sizeof(ext));
+		out->ddk_major = le16_to_cpu(ext.fw_version_major);
+		out->ddk_minor = le16_to_cpu(ext.fw_version_minor);
+		out->ddk_build = le32_to_cpu(ext.fw_version_build);
+		out->ddk_valid = true;
+	}
 
 	for (u32 i = 0; i < entry_num; i++) {
 		struct pvr_laguna_fw_layout_entry ent;
@@ -845,6 +870,7 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 	struct drm_device *drm_dev = from_pvr_device(pvr_dev);
 	struct pvr_laguna_data *laguna = pvr_dev->laguna;
 	struct pvr_laguna_fw_parsed parsed;
+	char ddk[sizeof("65535.65535")] = "unknown";
 	const struct firmware *fw;
 	int err;
 
@@ -867,20 +893,18 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 		return err;
 	}
 
-	{
-		bool is_malibu = of_device_is_compatible(drm_dev->dev->of_node,
-							 "google,mbu-gpu");
+	if (parsed.ddk_valid)
+		snprintf(ddk, sizeof(ddk), "%u.%u", parsed.ddk_major, parsed.ddk_minor);
 
-		if (!pvr_laguna_fw_abi_supported(is_malibu,
-						 parsed.abi_version)) {
-			drm_err(drm_dev,
-				"unsupported signed firmware ABI %#x in %s (expected %#x)\n",
-				parsed.abi_version, PVR_LAGUNA_SIGNED_FW_NAME,
-				is_malibu ? PVR_MALIBU_FW_ABI_VERSION :
-					    PVR_LAGUNA_FW_ABI_VERSION);
-			release_firmware(fw);
-			return -EINVAL;
-		}
+	if (!pvr_laguna_fw_version_supported(parsed.ddk_valid, parsed.ddk_major,
+					     parsed.ddk_minor, parsed.abi_version)) {
+		drm_err(drm_dev,
+			"unsupported %s: DDK %s (build %u) ABI %#x, expected DDK %u.%u ABI %#x\n",
+			PVR_LAGUNA_SIGNED_FW_NAME, ddk, parsed.ddk_build, parsed.abi_version,
+			PVR_LAGUNA_FW_DDK_MAJOR, PVR_LAGUNA_FW_DDK_MINOR,
+			PVR_LAGUNA_FW_ABI_VERSION);
+		release_firmware(fw);
+		return -EINVAL;
 	}
 
 	laguna->fw_hdr_file_off = parsed.hdr_file_off;
@@ -889,6 +913,10 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 	laguna->fw_body_file_off = parsed.body_file_off;
 	laguna->fw_body_size = parsed.body_size;
 	laguna->fw_abi_version = parsed.abi_version;
+	laguna->fw_ddk_major = parsed.ddk_major;
+	laguna->fw_ddk_minor = parsed.ddk_minor;
+	laguna->fw_ddk_build = parsed.ddk_build;
+	laguna->fw_ddk_valid = parsed.ddk_valid;
 	laguna->fw_code_alloc_size = parsed.code_alloc_size;
 	laguna->fw_data_alloc_size = parsed.data_alloc_size;
 	laguna->fw_rodata_alloc_size = parsed.rodata_alloc_size;
@@ -901,11 +929,11 @@ int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev)
 	pvr_dev->fw_dev.firmware = fw;
 
 	drm_info(drm_dev,
-		 "validated signed Volcanic firmware %s (size=%zu, hdr=%#x@%#x, GPUF@%#x, body=%#x@%#x, abi=%#x, code=%#x, data=%#x, rodata=%#x, cm_code=%#x, cm_data=%#x)\n",
-		 PVR_LAGUNA_SIGNED_FW_NAME, fw->size,
+		 "validated signed Volcanic firmware %s (size=%zu, ddk=%s, abi=%#x, hdr=%#x@%#x, GPUF@%#x, body=%#x@%#x, code=%#x, data=%#x, rodata=%#x, cm_code=%#x, cm_data=%#x)\n",
+		 PVR_LAGUNA_SIGNED_FW_NAME, fw->size, ddk, parsed.abi_version,
 		 parsed.hdr_size, parsed.hdr_file_off,
 		 parsed.hdr_file_off + parsed.hdr_magic_off,
-		 parsed.body_size, parsed.body_file_off, parsed.abi_version,
+		 parsed.body_size, parsed.body_file_off,
 		 parsed.code_alloc_size, parsed.data_alloc_size,
 		 parsed.rodata_alloc_size, parsed.coremem_code_alloc_size,
 		 parsed.coremem_data_alloc_size);

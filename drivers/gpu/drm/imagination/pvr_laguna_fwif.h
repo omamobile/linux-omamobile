@@ -8,7 +8,7 @@
  *
  * Derived from Imagination's Volcanic FWIF definitions and Pixel 10 GPU
  * kernel headers (GrapheneOS/kernel_pixel, branch 17-qpr2-muzel, tag
- * 2026121600, private/google-modules/powervr/pvrsrvkm/include/volcanic/);
+ * 2026111300, private/google-modules/powervr/pvrsrvkm/include/volcanic/);
  * structure sizes and offsets are locked with compile-time static_assert()s.
  */
 

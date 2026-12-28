@@ -70,7 +70,8 @@ struct tipc_chan;
 #define PVR_LAGUNA_FW_FOOTER_VERSION		0U
 #define PVR_LAGUNA_FW_FOOTER_MAX_PA_RANGES	64U
 #define PVR_LAGUNA_FW_ABI_VERSION		0x21U
-#define PVR_MALIBU_FW_ABI_VERSION		0x29U
+#define PVR_LAGUNA_FW_DDK_MAJOR			25U
+#define PVR_LAGUNA_FW_DDK_MINOR			3U
 
 /* Trusty IPC port and TF-A EL3 SMC_OEM_GPU_CONTROL ABI. */
 #define PVR_LAGUNA_TRUSTY_GPU_PORT		"com.android.trusty.pixel_gpu"
@@ -165,6 +166,10 @@ struct pvr_laguna_data {
 	u32 fw_body_file_off;
 	u32 fw_body_size;
 	u32 fw_abi_version;
+	u16 fw_ddk_major;
+	u16 fw_ddk_minor;
+	u32 fw_ddk_build;
+	bool fw_ddk_valid;
 	u32 fw_code_alloc_size;
 	u32 fw_data_alloc_size;
 	u32 fw_rodata_alloc_size;
@@ -237,11 +242,19 @@ struct pvr_laguna_data {
 	struct pvr_laguna_tz tz;
 };
 
-/* Accepted signed firmware ABI per SoC variant; 0 means unreported. */
-static inline bool pvr_laguna_fw_abi_supported(bool is_malibu, u32 abi)
+/*
+ * Match the DDK 25.3 structures in pvr_laguna_fwif.h. Headers with
+ * info_version < 2 lack a DDK version, and standalone images without
+ * a Pixel footer have abi == 0.
+ */
+static inline bool pvr_laguna_fw_version_supported(bool ddk_valid, u16 ddk_major,
+						   u16 ddk_minor, u32 abi)
 {
-	return !abi || abi == (is_malibu ? PVR_MALIBU_FW_ABI_VERSION :
-					   PVR_LAGUNA_FW_ABI_VERSION);
+	if (ddk_valid && (ddk_major != PVR_LAGUNA_FW_DDK_MAJOR ||
+			  ddk_minor != PVR_LAGUNA_FW_DDK_MINOR))
+		return false;
+
+	return !abi || abi == PVR_LAGUNA_FW_ABI_VERSION;
 }
 
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;

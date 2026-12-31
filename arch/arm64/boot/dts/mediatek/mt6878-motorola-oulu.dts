@@ -242,6 +242,33 @@
 	power-domain@1 { status = "okay"; }; /* CONN prerequisite */
 };
 
+/* Audio bring-up enable; not runtime-validated end to end on oulu yet. */
+&mt6685_audclk { status = "okay"; };
+&mt6369_codec { status = "okay"; };
+&audiosys { status = "okay"; };
+&oulu_afe { status = "okay"; };
+&oulu_sound { status = "okay"; };
+&aw882xx_smartpa_rcv { status = "okay"; };
+&aw882xx_smartpa_spk { status = "okay"; };
+&fsa4480 { status = "okay"; };
+&oulu_pio {
+	oulu_periph_i2c6_pins: periph-i2c6-pins {
+		pins-i2c6 {
+			pinmux = <PINMUX_GPIO137__FUNC_SCL6>,
+				 <PINMUX_GPIO138__FUNC_SDA6>;
+		};
+	};
+};
+&oulu_i2c6 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&oulu_periph_i2c6_pins>;
+};
+&spm {
+	power-domain@2 { status = "okay"; }; /* AUDIO */
+};
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

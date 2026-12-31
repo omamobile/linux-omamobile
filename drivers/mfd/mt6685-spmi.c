@@ -219,6 +219,14 @@ void mt6685_set_dcxo_mode(u8 mode)
 }
 EXPORT_SYMBOL_GPL(mt6685_set_dcxo_mode);
 
+static void mt6685_clear_regmap(void *data)
+{
+	struct mt6685 *mt = data;
+
+	if (mt6685_regmap == mt->regmap)
+		mt6685_regmap = NULL;
+}
+
 static int mt6685_spmi_probe(struct spmi_device *sdev)
 {
 	struct device *dev = &sdev->dev;
@@ -234,8 +242,6 @@ static int mt6685_spmi_probe(struct spmi_device *sdev)
 	if (IS_ERR(mt->regmap))
 		return PTR_ERR(mt->regmap);
 
-	mt6685_regmap = mt->regmap;
-
 	/*
 	 * No chip ID check: reading the ID (0x8) from the AP times out and
 	 * makes the PMIF clear its init-done flag, after which the modem
@@ -249,7 +255,16 @@ static int mt6685_spmi_probe(struct spmi_device *sdev)
 			return ret;
 	}
 
-	return devm_of_platform_populate(dev);
+	ret = devm_of_platform_populate(dev);
+	if (ret)
+		return ret;
+
+	/* Publish only after every fallible probe step succeeded. */
+	ret = devm_add_action_or_reset(dev, mt6685_clear_regmap, mt);
+	if (ret)
+		return ret;
+	mt6685_regmap = mt->regmap;
+	return 0;
 }
 
 static const struct of_device_id mt6685_spmi_match[] = {

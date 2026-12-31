@@ -460,17 +460,23 @@ static int mt7921_soc_dev_info(struct mt792x_dev *dev, struct sk_buff *skb)
 		return -EINVAL;
 
 	sbss = &mt7921_soc_dev(dev)->bss[idx];
-	if (!req->active)
+	if (!req->active) {
 		mt7921_soc_abort_channel(dev, idx);
-	if (!req->active && sbss->connected) {
-		sbss->connected = false;
-		vif = mt7921_soc_find_vif(dev, idx);
-		if (vif)
-			mt7921_soc_pm_bss(dev, vif, false);
+		if (sbss->connected) {
+			sbss->connected = false;
+			vif = mt7921_soc_find_vif(dev, idx);
+			if (vif)
+				mt7921_soc_pm_bss(dev, vif, false);
+		}
 	}
 	sbss->active = req->active;
 	if (req->active) {
-		sbss->ap = mt7921_soc_dev(dev)->adding_ap;
+		/* DEV_INFO carries no interface type: recover it from the vif */
+		vif = mt7921_soc_find_vif(dev, idx);
+		if (vif)
+			sbss->ap = vif->type == NL80211_IFTYPE_AP;
+		else
+			sbss->ap = mt7921_soc_dev(dev)->adding_ap;
 		sbss->privacy = false;
 		sbss->has_ip = false;
 		sbss->lp = false;
@@ -478,11 +484,17 @@ static int mt7921_soc_dev_info(struct mt792x_dev *dev, struct sk_buff *skb)
 
 	mt7921_soc_send_activate(dev, idx, req->omac_idx, req->omac_addr, sbss->ap,
 				 req->active);
-	if (req->active)
+	if (req->active) {
 		/* The firmware defaults to power save */
 		mt7921_soc_ps_profile(dev, idx, false);
-	else
+	} else {
 		mt7921_soc_remove_sta(dev, 1, 27, idx);
+		sbss->ap = false;
+		sbss->privacy = false;
+		sbss->has_ip = false;
+		sbss->lp = false;
+		sbss->ps = false;
+	}
 
 	return 0;
 }
@@ -649,18 +661,25 @@ static int mt7921_soc_bss_info(struct mt792x_dev *dev, struct sk_buff *skb)
 	if (!basic && !rlm)
 		return 0;
 
-	vif = mt7921_soc_find_vif(dev, bss_idx);
-	if (!vif)
-		return 0;
-
 	was_connected = sbss->connected;
-	if (basic)
+	if (basic) {
+		sbss->active = basic->active;
 		sbss->connected = sbss->active && !basic->conn_state;
-
-	if (was_connected && !sbss->connected) {
-		mt7921_soc_abort_channel(dev, bss_idx);
-		mt7921_soc_pm_bss(dev, vif, false);
 	}
+
+	if (was_connected && !sbss->connected)
+		mt7921_soc_abort_channel(dev, bss_idx);
+
+	vif = mt7921_soc_find_vif(dev, bss_idx);
+	if (!vif) {
+		mt7921_soc_lp_update(dev, bss_idx);
+		if (was_connected && !sbss->connected)
+			mt7921_soc_remove_sta(dev, 1, 27, bss_idx);
+		return 0;
+	}
+
+	if (was_connected && !sbss->connected)
+		mt7921_soc_pm_bss(dev, vif, false);
 
 	if (!was_connected && sbss->connected) {
 		sbss->connected_at = jiffies;
@@ -670,6 +689,12 @@ static int mt7921_soc_bss_info(struct mt792x_dev *dev, struct sk_buff *skb)
 	mt7921_soc_lp_update(dev, bss_idx);
 
 	mt7921_soc_send_bss_info(dev, vif, sbss);
+	if (!sbss->active) {
+		sbss->privacy = false;
+		sbss->has_ip = false;
+		sbss->lp = false;
+		sbss->ps = false;
+	}
 
 	if (was_connected && !sbss->connected)
 		mt7921_soc_remove_sta(dev, 1, 27, bss_idx);

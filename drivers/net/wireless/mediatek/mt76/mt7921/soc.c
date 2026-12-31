@@ -1482,6 +1482,7 @@ static int mt7921_soc_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif
 
 static int mt7921_soc_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	struct mt7921_soc_dev *sdev = mt7921_soc_dev(mt792x_hw_dev(hw));
 	int ret;
 
@@ -1489,6 +1490,9 @@ static int mt7921_soc_add_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 	sdev->adding_ap = vif->type == NL80211_IFTYPE_AP;
 	ret = mt7921_ops.add_interface(hw, vif);
 	sdev->adding_ap = false;
+	if (!ret)
+		sdev->bss[mvif->bss_conf.mt76.idx].ap =
+			vif->type == NL80211_IFTYPE_AP;
 
 	return ret;
 }

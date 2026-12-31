@@ -332,6 +332,13 @@
  */
 &{/soc/modem@10209000} { status = "okay"; };
 
+/* Verified TEE /mobicore and JIIOV fingerprint board control. */
+&mobicore { status = "okay"; };
+&oulu_spi1 { status = "okay"; };
+&jiiov_tee { status = "okay"; };
+&fingerprint_goodix { status = "disabled"; };
+&oulu_mt6369_vfp { status = "okay"; };
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

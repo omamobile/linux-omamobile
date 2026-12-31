@@ -429,16 +429,25 @@ mdw_dmabuf_map(struct dma_buf_attachment *attach,
 {
 	struct mtk_apu_mdw_mem *mem = attach->dmabuf->priv;
 	struct sg_table *sgt;
+	int ret;
 
 	sgt = kzalloc_obj(*sgt);
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
-	if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+
+	ret = dma_get_sgtable(mem->apu->dev, sgt, mem->vaddr,
+			      mem->dma_addr, mem->alloc_size);
+	if (ret) {
 		kfree(sgt);
-		return ERR_PTR(-ENOMEM);
+		return ERR_PTR(ret);
 	}
-	sg_dma_address(sgt->sgl) = mem->dma_addr;
-	sg_dma_len(sgt->sgl) = mem->alloc_size;
+
+	ret = dma_map_sgtable(attach->dev, sgt, dir, 0);
+	if (ret) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(ret);
+	}
 	return sgt;
 }
 
@@ -446,8 +455,23 @@ static void mdw_dmabuf_unmap(struct dma_buf_attachment *attach,
 			     struct sg_table *sgt,
 			     enum dma_data_direction dir)
 {
+	dma_unmap_sgtable(attach->dev, sgt, dir, 0);
 	sg_free_table(sgt);
 	kfree(sgt);
+}
+
+static int mdw_dmabuf_vmap(struct dma_buf *dbuf, struct iosys_map *map)
+{
+	struct mtk_apu_mdw_mem *mem = dbuf->priv;
+
+	if (!mem)
+		return -ENODEV;
+	iosys_map_set_vaddr(map, mem->vaddr);
+	return 0;
+}
+
+static void mdw_dmabuf_vunmap(struct dma_buf *dbuf, struct iosys_map *map)
+{
 }
 
 static int mdw_dmabuf_mmap(struct dma_buf *dbuf, struct vm_area_struct *vma)
@@ -483,6 +507,8 @@ static const struct dma_buf_ops mdw_dmabuf_ops = {
 	.map_dma_buf = mdw_dmabuf_map,
 	.unmap_dma_buf = mdw_dmabuf_unmap,
 	.mmap = mdw_dmabuf_mmap,
+	.vmap = mdw_dmabuf_vmap,
+	.vunmap = mdw_dmabuf_vunmap,
 	.release = mdw_dmabuf_release,
 };
 

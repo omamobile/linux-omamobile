@@ -2,9 +2,11 @@
 config MTK_APUSYS
 	tristate "MediaTek MT6878 APU (APUSYS) initial port"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC
 	depends on OF
 	select RPMSG
 	select RPMSG_MTK_APU
+	select SYNC_FILE
 	help
 	  Initial mainline port of the MediaTek MT6878 APU subsystem:
 	  APU top power/clock/reset sequencing over ATF SMC, the RV33

@@ -326,6 +326,12 @@
 	};
 };
 
+/*
+ * Bring-up enable for the modem CCCI probe gate; not runtime-validated
+ * end to end on oulu yet.
+ */
+&{/soc/modem@10209000} { status = "okay"; };
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

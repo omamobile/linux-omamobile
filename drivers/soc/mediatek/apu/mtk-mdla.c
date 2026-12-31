@@ -119,6 +119,8 @@ struct mtk_mdla_dev {
 	u32 force_pwr_on;
 	char boot_method[32];
 	bool cfg_valid;
+	bool cfg_wanted;
+	bool cfg_pre_secure;
 	void *cfg0;
 	dma_addr_t cfg0_da;
 	void *cfg1;
@@ -139,6 +141,11 @@ struct mtk_mdla_dev {
 	struct completion tx_ack;
 	struct mdla_ipi_msg tx_reply;
 	bool tx_reply_valid;
+	/* protects tx request expectation/reply against rpmsg callback */
+	spinlock_t tx_lock;
+	bool tx_pending;
+	u32 tx_expect_type0;
+	u16 tx_expect_type1;
 	struct delayed_work addr_work;
 	u32 tx_sends;
 	u32 tx_errors;
@@ -151,6 +158,7 @@ struct mtk_mdla_dev {
 static struct mtk_mdla_dev *g_mdla;
 
 static int mtk_mdla_alloc_debug_mem(struct mtk_mdla_dev *mdla);
+static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla);
 
 static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 				    u32 type1, u32 dir, u64 data,
@@ -163,6 +171,8 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 		.data = data,
 	};
 	int ret;
+	unsigned long flags;
+	bool reply_valid;
 
 	if (!mdla->tx_rpdev || !mdla->tx_rpdev->ept)
 		return -ENODEV;
@@ -173,13 +183,24 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 		return ret;
 
 	if (dir == MDLA_IPI_READ) {
+		spin_lock_irqsave(&mdla->tx_lock, flags);
 		reinit_completion(&mdla->tx_ack);
 		mdla->tx_reply_valid = false;
+		mdla->tx_pending = true;
+		mdla->tx_expect_type0 = type0;
+		mdla->tx_expect_type1 = (u16)type1;
+		spin_unlock_irqrestore(&mdla->tx_lock, flags);
 	}
 
 	ret = rpmsg_send(mdla->tx_rpdev->ept, &msg, sizeof(msg));
 	if (ret) {
 		mdla->tx_errors++;
+		if (dir == MDLA_IPI_READ) {
+			spin_lock_irqsave(&mdla->tx_lock, flags);
+			mdla->tx_pending = false;
+			mdla->tx_reply_valid = false;
+			spin_unlock_irqrestore(&mdla->tx_lock, flags);
+		}
 		rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
 		return ret;
 	}
@@ -191,16 +212,25 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 
 		if (!wait_for_completion_timeout(&mdla->tx_ack,
 						 ack_timeout)) {
+			spin_lock_irqsave(&mdla->tx_lock, flags);
+			mdla->tx_pending = false;
+			mdla->tx_reply_valid = false;
+			spin_unlock_irqrestore(&mdla->tx_lock, flags);
 			mdla->tx_errors++;
 			rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
 			return -ETIMEDOUT;
 		}
-		if (!mdla->tx_reply_valid) {
+		spin_lock_irqsave(&mdla->tx_lock, flags);
+		reply_valid = mdla->tx_reply_valid && !mdla->tx_pending;
+		if (reply_valid && reply)
+			*reply = mdla->tx_reply;
+		mdla->tx_reply_valid = false;
+		mdla->tx_pending = false;
+		spin_unlock_irqrestore(&mdla->tx_lock, flags);
+		if (!reply_valid) {
 			rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
 			return -EPROTO;
 		}
-		if (reply)
-			*reply = mdla->tx_reply;
 	}
 	/*
 	 * Power-off hint is sent from mtk_mdla_tx_cb() when the firmware reply
@@ -230,6 +260,9 @@ static int mtk_mdla_send_addr_info(struct mtk_mdla_dev *mdla)
 
 	if (!mdla)
 		return 0;
+	if (mdla->cfg_wanted && !mdla->cfg_valid && mdla->apu &&
+	    mtk_apu_is_powered(mdla->apu))
+		mtk_mdla_alloc_cfg(mdla);
 	/*
 	 * Vendor mdla_plat_send_addr_info(): BOOT/MAIN only when cfg0/cfg1 are
 	 * valid staged buffers; backup/dbg/rv_dbg are sent independently.  On
@@ -306,6 +339,8 @@ static int mtk_mdla_tx_cb(struct rpmsg_device *rpdev, void *data, int len,
 {
 	struct mtk_mdla_dev *mdla = g_mdla;
 	struct mdla_ipi_msg *msg = data;
+	unsigned long flags;
+	bool matched = false;
 
 	if (!mdla) {
 		pr_info("mdla-tx: %d-byte message before platform device\n", len);
@@ -323,10 +358,23 @@ static int mtk_mdla_tx_cb(struct rpmsg_device *rpdev, void *data, int len,
 		dev_dbg(mdla->dev, "mdla-tx unexpected dir=%u type0=%u\n",
 			msg->dir, msg->type0);
 	} else {
-		mdla->tx_reply = *msg;
-		mdla->tx_reply_valid = true;
+		spin_lock_irqsave(&mdla->tx_lock, flags);
+		if (mdla->tx_pending &&
+		    msg->type0 == mdla->tx_expect_type0 &&
+		    msg->type1 == mdla->tx_expect_type1) {
+			mdla->tx_reply = *msg;
+			mdla->tx_reply_valid = true;
+			mdla->tx_pending = false;
+			matched = true;
+		}
+		spin_unlock_irqrestore(&mdla->tx_lock, flags);
+		if (!matched)
+			dev_dbg(mdla->dev,
+				"mdla-tx ignoring stale reply type0=%u type1=%u\n",
+				msg->type0, msg->type1);
 	}
-	complete(&mdla->tx_ack);
+	if (matched)
+		complete(&mdla->tx_ack);
 	if (mdla->tx_rpdev && mdla->tx_rpdev->ept)
 		rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
 	return 0;
@@ -379,6 +427,11 @@ static int mtk_mdla_tx_probe(struct rpmsg_device *rpdev)
 		return 0;
 	mdla->tx_rpdev = rpdev;
 	/* The channel appears after RV33 boot, inside the APU power window. */
+	ret = mtk_mdla_alloc_cfg(mdla);
+	if (ret)
+		dev_warn(mdla->dev,
+			 "mdla: cfg buffer allocation failed (%d); BOOT/MAIN IPIs disabled\n",
+			 ret);
 	ret = mtk_mdla_alloc_debug_mem(mdla);
 	if (ret)
 		dev_warn(mdla->dev,
@@ -805,13 +858,14 @@ static void mtk_mdla_free_cfg(struct mtk_mdla_dev *mdla)
 	mdla->cfg_valid = false;
 }
 
-static int mtk_mdla_load_cfg(struct mtk_mdla_dev *mdla)
+static int mtk_mdla_parse_boot_method(struct mtk_mdla_dev *mdla)
 {
 	const char *method;
-	bool pre_secure;
 	int ret;
 
 	mdla->cfg_valid = false;
+	mdla->cfg_wanted = false;
+	mdla->cfg_pre_secure = false;
 	ret = of_property_read_string(mdla->dev->of_node, "boot-method",
 				      &method);
 	if (ret < 0) {
@@ -829,21 +883,35 @@ static int mtk_mdla_load_cfg(struct mtk_mdla_dev *mdla)
 	}
 
 	strscpy(mdla->boot_method, method, sizeof(mdla->boot_method));
-	pre_secure = !strcmp(method, "PreSecureBoot");
-	if (!pre_secure && strcmp(method, "array") && strcmp(method, "bin") &&
-	    strcmp(method, "elf")) {
+	mdla->cfg_pre_secure = !strcmp(method, "PreSecureBoot");
+	if (!mdla->cfg_pre_secure && strcmp(method, "array") &&
+	    strcmp(method, "bin") && strcmp(method, "elf")) {
 		dev_warn(mdla->dev,
 			 "unknown boot-method '%s'; cfg buffers disabled\n",
 			 method);
 		return 0;
 	}
 
-	/*
-	 * Explicit DT opt-in only.  No vendor microcode blob is built into the
-	 * kernel; owner-local cfg files are requested only when the DT names a
-	 * boot-method, and loading failure disables BOOT/MAIN IPIs instead of
-	 * sending zeroed cfg buffers.
-	 */
+	mdla->cfg_wanted = true;
+	return 0;
+}
+
+/*
+ * Explicit DT opt-in only, allocated inside the APU power window (mdla-tx
+ * rpmsg probe or a powered addr-info query), never in platform probe.  No
+ * vendor microcode blob is built into the kernel; owner-local cfg files are
+ * requested only when the DT names a boot-method, and loading failure
+ * disables BOOT/MAIN IPIs instead of sending zeroed cfg buffers.
+ */
+static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla)
+{
+	int ret;
+
+	if (!mdla->cfg_wanted || mdla->cfg_valid)
+		return 0;
+	if (!mdla->apu || !mtk_apu_is_powered(mdla->apu))
+		return -ESHUTDOWN;
+
 	mdla->cfg0 = dma_alloc_coherent(mdla->dev, MDLA_CFG0_SIZE,
 					&mdla->cfg0_da, GFP_KERNEL);
 	mdla->cfg1 = dma_alloc_coherent(mdla->dev, MDLA_CFG1_SIZE,
@@ -855,7 +923,7 @@ static int mtk_mdla_load_cfg(struct mtk_mdla_dev *mdla)
 	memset(mdla->cfg0, 0, MDLA_CFG0_SIZE);
 	memset(mdla->cfg1, 0, MDLA_CFG1_SIZE);
 
-	if (!pre_secure) {
+	if (!mdla->cfg_pre_secure) {
 		ret = mdla_load_cfg_file(mdla->dev,
 					 "mediatek/mdla_v3_5_cfg0.bin",
 					 mdla->cfg0, MDLA_CFG0_SIZE);
@@ -866,7 +934,8 @@ static int mtk_mdla_load_cfg(struct mtk_mdla_dev *mdla)
 		if (ret) {
 			dev_warn(mdla->dev,
 				 "boot-method=%s cfg files unavailable (%d); disabling BOOT/MAIN IPIs\n",
-				 method, ret);
+				 mdla->boot_method, ret);
+			mdla->cfg_wanted = false;
 			mtk_mdla_free_cfg(mdla);
 			return 0;
 		}
@@ -924,6 +993,8 @@ static int mtk_mdla_alloc_debug_mem(struct mtk_mdla_dev *mdla)
 {
 	if (mdla->backup_mem && mdla->dbg_mem && mdla->rv_dbg_mem)
 		return 0;
+	if (!mdla->apu || !mtk_apu_is_powered(mdla->apu))
+		return -ESHUTDOWN;
 	if (!mdla->backup_size)
 		mtk_mdla_init_debug_sizes(mdla);
 
@@ -957,6 +1028,7 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 	mdla->dev = dev;
 	mdla->timeout_ms = MDLA_DEFAULT_TIMEOUT;
 	mutex_init(&mdla->ipi_lock);
+	spin_lock_init(&mdla->tx_lock);
 	init_completion(&mdla->tx_ack);
 	INIT_DELAYED_WORK(&mdla->addr_work, mtk_mdla_addr_work);
 
@@ -991,9 +1063,8 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to set 32-bit DMA mask\n");
 	}
 
-	ret = mtk_mdla_load_cfg(mdla);
-	if (ret)
-		goto err_put_dev;
+	/* Only parse DT here; coherent cfg buffers need the APU powered. */
+	mtk_mdla_parse_boot_method(mdla);
 
 	mdla->misc.minor = MISC_DYNAMIC_MINOR;
 	mdla->misc.name = MDLA_DEVICE_NAME;
@@ -1021,7 +1092,6 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 err_free_cfg:
 	mtk_mdla_free_debug_mem(mdla);
 	mtk_mdla_free_cfg(mdla);
-err_put_dev:
 	put_device(mdla->apu_dev);
 	return ret;
 }

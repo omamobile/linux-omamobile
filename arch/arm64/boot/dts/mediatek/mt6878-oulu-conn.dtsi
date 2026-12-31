@@ -52,7 +52,7 @@
 		};
 	};
 
-	consys: connsys@18000000 {
+	oulu_connsys: connsys@18000000 {
 		compatible = "mediatek,mt6878-connsys";
 		reg = <0x0 0x18000000 0x0 0x80000>,
 		      <0x0 0x1c00d000 0x0 0x1000>;
@@ -78,7 +78,7 @@
 		      <0x0 0x18800000 0x0 0x21000>;
 		reg-names = "conn", "bgf";
 		interrupts = <GIC_SPI 693 IRQ_TYPE_LEVEL_HIGH 0>;
-		mediatek,connsys = <&consys>;
+		mediatek,connsys = <&oulu_connsys>;
 		/*
 		 * The firmware has no valid BD address of its own; add
 		 * local-bd-address = [..] from the phone's own stock
@@ -101,7 +101,7 @@
 			     <GIC_SPI 383 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 389 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 129 IRQ_TYPE_LEVEL_HIGH 0>;
-		mediatek,connsys = <&consys>;
+		mediatek,connsys = <&oulu_connsys>;
 		/* Stock uses GPIO143/144 as external L1/L5 eLNA enables. */
 		pinctrl-names = "default";
 		pinctrl-0 = <&gps_elna_pins>;
@@ -121,7 +121,7 @@
 		interrupts = <GIC_SPI 484 IRQ_TYPE_LEVEL_HIGH 0>,
 			     <GIC_SPI 692 IRQ_TYPE_LEVEL_HIGH 0>;
 		memory-region = <&wifi_dma>;
-		mediatek,connsys = <&consys>;
+		mediatek,connsys = <&oulu_connsys>;
 		status = "disabled";
 	};
 };

@@ -1128,7 +1128,8 @@ static int mt7921_soc_thermal_config(struct mt792x_dev *dev)
 			char string[32];
 			char value[32];
 		} __packed item;
-		u8 pad[272 - 68];
+		/* 12-byte header + 68-byte item + pad = 272 bytes */
+		u8 pad[272 - 12 - 68];
 	} __packed cfg = {
 		.type = cpu_to_le32(1),
 		.item_num = 1,
@@ -1142,6 +1143,8 @@ static int mt7921_soc_thermal_config(struct mt792x_dev *dev)
 		},
 	};
 	int i, ret;
+
+	BUILD_BUG_ON(sizeof(cfg) != 272);
 
 	for (i = 0; i < ARRAY_SIZE(prot); i++) {
 		ret = mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_PROT), prot[i],

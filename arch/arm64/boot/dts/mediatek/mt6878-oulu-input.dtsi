@@ -167,7 +167,7 @@
 		status = "disabled";
 		interrupt-parent = <&oulu_pio>;
 		interrupts = <9 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&oulu_pio 41 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&oulu_pio 41 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&oulu_haptic_irq_pins &oulu_haptic_reset_pins>;
 	};

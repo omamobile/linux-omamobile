@@ -72,18 +72,29 @@
 /*
  * Verified oulu platform core hardware enabled in the minimal installable
  * DTB: power controllers, PMIC/regulators/charging/thermal, UFS, USB gadget
- * and keys.  Display, touch, GPU and optional subsystems stay disabled
- * until their follow-up driver series are applied.
+ * and the PMIC power/home keys.  Display, touch, GPU, keypad and optional
+ * subsystems stay disabled until their follow-up driver series are applied.
  */
 &scpsys { status = "okay"; };
 &hwv { status = "okay"; };
 &hwv_spm { status = "okay"; };
 
-/* Keep the live-validated power-domain gate state. */
+/*
+ * Keep the live-validated power-domain gate state. Future-subsystem domains
+ * stay disabled here and are enabled by their owning bring-up stage.
+ */
 &oulu_pmic_adc { status = "disabled"; };
 &spm {
+	power-domain@1 { status = "disabled"; }; /* CONN */
+	power-domain@2 { status = "disabled"; }; /* AUDIO */
+	power-domain@3 { status = "disabled"; }; /* CSI_RX */
 	power-domain@5 { status = "disabled"; }; /* SSUSB (LK-left-on) */
+	power-domain@8 { status = "disabled"; }; /* DISP */
 	power-domain@9 { status = "disabled"; }; /* VEN0 (media gate) */
+	power-domain@10 {
+		status = "disabled"; /* CAM_VCORE */
+		power-domain@13 { status = "disabled"; }; /* CAM_MAIN */
+	};
 	power-domain@19 { status = "disabled"; }; /* VDE0 (media gate) */
 	power-domain@20 { status = "disabled"; }; /* MM_PROC */
 };
@@ -164,7 +175,11 @@
 &usb_host { status = "disabled"; };
 
 &{/gpio-keys} { status = "okay"; };
-&oulu_keypad { status = "okay"; };
+/*
+ * The MTK keypad driver lands in the follow-up display/input stage; keep the
+ * node disabled until that stage enables it.
+ */
+&oulu_keypad { status = "disabled"; };
 
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the live-validated unified DTB contract (no MKP/hypervisor nodes). */

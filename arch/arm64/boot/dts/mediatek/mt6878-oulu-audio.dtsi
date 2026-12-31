@@ -6,8 +6,8 @@
  * AW88261 smart amplifiers on I2C6 and the FSA4480 USB-C/headset switch.
  *
  * Include this file from the oulu board DTS after the MT6878 SoC and PMIC
- * descriptions, which must provide the labels afe, pio, i2c6, mt6369,
- * mt6369_adc, mt6369_efuse and mt6369_vant18.
+ * descriptions, which must provide the labels oulu_afe, oulu_pio, oulu_i2c6,
+ * mt6369, oulu_mt6369_adc, mt6369_efuse and mt6369_vant18.
  *
  * Node values come from the stock oulu device tree (I2C addresses, channels,
  * pin muxes and codec properties); see
@@ -185,13 +185,13 @@
  */
 /*
  * The MT6369 codec and sound-card nodes need the PMIC fragment labels
- * (mt6369, mt6369_adc, mt6369_efuse, mt6369_vant18) and live in the split
- * integration fragment mt6878-oulu-audio-pmic.dtsi until that branch merges.
+ * (mt6369, oulu_mt6369_adc, mt6369_efuse, mt6369_vant18) and live in the split
+ * integration fragment mt6878-oulu-audio-pmic.dtsi.
  */
 
 &oulu_i2c6 {
 	aw882xx_smartpa_rcv: aw882xx@34 {
-		compatible = "awinic,aw882xx_smartpa";
+		compatible = "awinic,aw882xx-smartpa";
 		reg = <0x34>;
 		#sound-dai-cells = <0>;
 		irq-gpio = <&oulu_pio 17 GPIO_ACTIVE_HIGH>;
@@ -204,7 +204,7 @@
 	};
 
 	aw882xx_smartpa_spk: aw882xx@35 {
-		compatible = "awinic,aw882xx_smartpa";
+		compatible = "awinic,aw882xx-smartpa";
 		reg = <0x35>;
 		#sound-dai-cells = <0>;
 		irq-gpio = <&oulu_pio 10 GPIO_ACTIVE_HIGH>;
@@ -217,10 +217,15 @@
 	};
 
 	fsa4480: fsa4480@42 {
-		compatible = "fsa,fsa4480-i2c";
+		compatible = "fcs,fsa4480";
 		reg = <0x42>;
 		mode-switch;
 		orientation-switch;
 		status = "disabled";
+		port {
+			fsa4480_sbu_mux: endpoint {
+				remote-endpoint = <&usb_c_sbu>;
+			};
+		};
 	};
 };

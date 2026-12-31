@@ -138,7 +138,7 @@
 	pinctrl-0 = <&oulu_touch_spi3_pins>;
 
 	touchscreen@0 {
-		compatible = "goodix,gt9916S";
+		compatible = "goodix,gt9916s";
 		reg = <0>;
 		status = "disabled";
 		interrupt-parent = <&oulu_pio>;
@@ -178,7 +178,7 @@
 	status = "disabled";
 
 	sgm37864: led-controller@63 {
-		compatible = "mediatek,sgm37864";
+		compatible = "sgmicro,sgm37864";
 		reg = <0x63>;
 		status = "disabled";
 		enable-gpios = <&oulu_pio 153 GPIO_ACTIVE_HIGH>;

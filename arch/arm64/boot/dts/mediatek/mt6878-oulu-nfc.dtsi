@@ -7,12 +7,10 @@
  *   - IRQ on GPIO2, level-high (stock DTBO sets irq_nfc to <2 0x04>)
  *   - VEN on GPIO40, active-high (qcom,sn-ven = <&oulu_pio 40 0>, 0x28 == 40)
  *
- * Stock has no supply, clock or firmware-download GPIO property on the
- * node. The reference clock is MT6685's XO-BBCK4 buffer (stock
- * srclken-rc nfc child, "BBCK4"); mainline has no MT6685 clkbuf provider
- * yet, so no clocks property is described here. Once one exists, add the
- * clock to this node. The eSE / SIM-SE side is a separate feature and is
- * not described.
+ * Stock has no supply or firmware-download GPIO property on the node. The
+ * reference clock is MT6685's XO-BBCK4 buffer (index 3 of mt6685_clkbuf,
+ * matching stock's srclken-rc nfc "BBCK4" child). The eSE / SIM-SE side is
+ * a separate feature and is not described.
  *
  * Included by the oulu board DTS. The node stays disabled until a
  * bring-up overlay enables it; the overlay must also enable &oulu_i2c12

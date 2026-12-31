@@ -12,15 +12,15 @@
  * and wireless charger (SC9624) have no public driver source and are kept
  * as disabled skeletons.
  *
- * All nodes are disabled by default: nothing here has been tested on oulu
- * hardware yet. Bring them up one change per boot with a bring-up
- * overlay: first mt6375 + ADC + charger at 5 V only, then the NFG1000
- * gauge with the battery NTC, and only after thermal validation consider
- * Type-C PD sink contracts beyond 5 V. The charger's initial battery
- * limits are deliberately conservative (500 mA, 4.35 V, 150 mA EoC).
+ * The fragment keeps every node disabled by default. The board DTS enables
+ * the verified MT6375 ADC/charger/TCPC, NFG1000 gauge and battery thermal
+ * zone with conservative limits (500 mA, 4.35 V, 150 mA EoC); the MT6375
+ * internal gauge stays disabled because the NFG1000 is the fitted gauge,
+ * and Type-C PD sink contracts beyond 5 V stay gated on thermal validation.
  *
  * Shared labels required from the SoC/PMIC board DTS:
- *   i2c5, i2c9, pio, thermal_zones, mt6375_adc (exported here)
+ *   oulu_i2c5, oulu_i2c9, oulu_pio, oulu_thermal_zones and the MT6375 ADC
+ *   provided by this fragment.
  */
 
 #include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
@@ -97,6 +97,12 @@
 				try-power-role = "sink";
 				typec-power-opmode = "default";
 				pd-disable;
+
+				port {
+					usb_c_sbu: endpoint {
+						remote-endpoint = <&fsa4480_sbu_mux>;
+					};
+				};
 			};
 		};
 	};
@@ -118,7 +124,7 @@
 	 * pullup-uv/pullup-ohm are the fallback if VREF cannot be read.
 	 */
 	nfg1000: fuel-gauge@55 {
-		compatible = "HXZY,nfg1000";
+		compatible = "hxzy,nfg1000";
 		reg = <0x55>;
 		status = "disabled";
 		io-channels = <&oulu_mt6375_adc MT6375_ADC_BATON>,

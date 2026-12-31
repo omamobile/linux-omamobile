@@ -9,9 +9,9 @@
  * SPMI PMIC, regulator and RTC bindings.
  *
  * Dependencies on the base MT6878 DTSI:
- *  - label spmi: SPMI controller at 0x1cc04000, reg = <0x1cc04000 0x900>,
+ *  - label oulu_spmi: SPMI controller at 0x1cc04000, reg = <0x1cc04000 0x8ff>,
  *    <0x1cc01000 0x100>, reg-names = "pmif", "spmimst";
- *  - label pio: pinctrl controller whose GPIO 212 is EINT for the PMIC
+ *  - label oulu_pio: pinctrl controller whose GPIO 212 is EINT for the PMIC
  *    SPMI RCS interrupt;
  *  - label clk26m if the PMIF clocks are described (optional; this
  *    fragment leaves them to the bootloader, matching the stock DTS).
@@ -427,9 +427,13 @@
 			#io-channel-cells = <1>;
 		};
 
-		/* Thermal/codec efuse; driven by the audio/thermal branch */
+		/*
+		 * Thermal/codec efuse; the nvmem driver lands with the audio/thermal
+		 * bring-up stage, so keep the node disabled until then.
+		 */
 		mt6369_efuse: efuse {
 			compatible = "mediatek,mt6373-efuse";
+			status = "disabled";
 			#address-cells = <1>;
 			#size-cells = <1>;
 
@@ -536,12 +540,14 @@
 
 		mt6685_audclk: audclk {
 			compatible = "mediatek,mt6685-audclk";
+			status = "disabled";
 			#clock-cells = <0>;
 			clock-output-names = "xo_bbck5";
 		};
 
 		mt6685_consys: consys {
 			compatible = "mediatek,mt6685-consys";
+			status = "disabled";
 		};
 	};
 };

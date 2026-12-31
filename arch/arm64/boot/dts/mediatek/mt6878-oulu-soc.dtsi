@@ -29,6 +29,18 @@
 #include <dt-bindings/soc/mediatek,boot-mode.h>
 #include <dt-bindings/thermal/mediatek,lvts-thermal.h>
 
+/ {
+	/*
+	 * Parent for fragments that add/delete carveouts; the bootloader
+	 * appends the real mblock reserved-memory children at boot.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
 &watchdog {
 	compatible = "mediatek,mt6878-wdt", "mediatek,mt6589-wdt",
 		     "syscon", "simple-mfd";

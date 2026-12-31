@@ -10,10 +10,12 @@
  * is not a DT node here and no firmware blob is shipped.
  *
  * Requires from the base/SoC/PMIC fragments:
- *   - pio, i2c10 and the reserved-memory mblock-28 scp_share window
- *     (0x8e000000, 0x11c8000) from mt6878.dtsi;
+ *   - oulu_pio and oulu_i2c10 from mt6878.dtsi;
  *   - infracfg_ao (0x10001000 syscon) from mt6878-oulu-soc.dtsi;
- *   - mt6363_vio18 (1.8 V SAR supply) from the PMIC fragment.
+ *   - oulu_mt6363_vio18 (1.8 V SAR supply) from the PMIC fragment.
+ *
+ * The SCP firmware runs from memory set up by the bootloader; no static
+ * reserved-memory window is described in this fragment.
  *
  * Register values, GPIOs, IRQ flags and the 59-entry SX937x init table come
  * from the stock oulu DT/DTBO (mt6878-oulu-common-overlay.dtsi, DTBO frag@81

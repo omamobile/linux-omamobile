@@ -2,9 +2,10 @@
 /*
  * Motorola Edge 2025 (oulu) MT6369 codec and sound-card nodes split out of
  * mt6878-oulu-audio.dtsi during the multimedia integration: this part needs
- * labels (mt6369, mt6369_adc, mt6369_efuse, mt6369_vant18) that the PMIC
- * branch provides in mt6878-oulu-pmic.dtsi. Include this file after the PMIC
- * fragment; until then the board DTS does not include it.
+ * labels (mt6369, oulu_mt6369_adc, mt6369_efuse, mt6369_vant18) that the PMIC
+ * fragment provides in mt6878-oulu-pmic.dtsi. Include this file after the PMIC
+ * fragment; the board DTS includes it with the codec, accdet and sound-card
+ * nodes disabled until the audio stage enables them.
  *
  * Node values come from the stock oulu device tree (see
  * device/oulu/ports/audio.md).
@@ -13,6 +14,7 @@
 &mt6369 {
 	mt6369_codec: codec {
 		compatible = "mediatek,mt6369-sound";
+		status = "disabled";
 		mediatek,dmic-mode = <0>;
 		mediatek,mic-type = <1 1 1>;
 		io-channels = <&oulu_mt6369_adc 0x0c>;

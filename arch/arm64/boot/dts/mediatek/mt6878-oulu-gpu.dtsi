@@ -25,27 +25,14 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 
 / {
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		/*
-		 * The MT6878 bootloader reserves 0x180000 at 0x7fe70000 for
-		 * the GPUEB; the first 16 KiB hold the gpufreq shared state
-		 * that the firmware expects the AP to hand it (gpueb-mem-table
-		 * MEM_ID_GPUFREQ). Confirm this range against the live DT
-		 * (/proc/device-tree/reserved-memory) before enabling G5.
-		 */
-		gpueb_gpufreq_mem: gpueb-gpufreq@7fe70000 {
-			reg = <0x0 0x7fe70000 0x0 0x4000>;
-			no-map;
-		};
-
-		gpueb_reserved: gpueb-reserved@7fe74000 {
-			reg = <0x0 0x7fe74000 0x0 0x17c000>;
-			no-map;
-		};
+	/*
+	 * Lookup key only: stock LK appends the real GPUEB shared-memory
+	 * mblock (<n> varies per boot) under /reserved-memory and its mblock
+	 * conflict check rejects a static reg node overlapping that range.
+	 * mtk-mfg resolves the LK node by compatible/name suffix when the
+	 * memory-region lookup below does not find a matching carveout.
+	 */
+	gpueb_lk_shared: gpueb-shared-memory {
 	};
 };
 
@@ -96,7 +83,7 @@
 			 <&gpueb_mbox 7>;
 		mbox-names = "fast-dvfs-event", "gpufreq", "sleep", "timer",
 			     "fhctl", "ccf", "fast-dvfs";
-		memory-region = <&gpueb_gpufreq_mem>;
+		memory-region = <&gpueb_lk_shared>;
 
 		#clock-cells = <1>;
 		#nvmem-cell-cells = <0>;

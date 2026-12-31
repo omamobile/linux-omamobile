@@ -10,13 +10,13 @@
  * GPL-2.0 kernel-kernel_device_modules-6.1 source (W1VDS commit
  * e247395aa6017b7c7ed19ab7d3ffaa107075e9f2, mt6878.dts) and stock DTBO 6.
  *
- * Dependencies supplied by other branches:
- *  - APU power domain (MT6878_POWER_DOMAIN_APU) and clocks: soc branch.
- *  - APU IOMMU IOVA translation (mtk_iommu MT6878 APU data, L42 ports):
- *    soc/IOMMU branch; the iommus properties are left commented until it
- *    lands. The apu-iommu0 phandle below binds the power/IRQ scaffold.
+ * Dependencies supplied by other fragments:
+ *  - APU power domain (MT6878_POWER_DOMAIN_APU) and clocks: soc fragment.
+ *  - APU IOMMU: both apusys_rv and mdla attach to the APU_CODE L42 port
+ *    domain (M4U_L42_P1_APU_CODE); the IOMMU shares the APU power rail, so
+ *    hardware setup is deferred by the IOMMU driver until runtime resume.
  *  - APU supplies (mt6319_6_vbuck3/vapu, mt6363_vsram_apu, mt6363_vbuck4):
- *    PMIC/regulator branch; optional vapu-supply/vcore-supply/vsram-supply
+ *    PMIC/regulator fragment; optional vapu-supply/vcore-supply/vsram-supply
  *    can be added here once those labels exist.
  *  - Shared tinysys/SMMU infrastructure is also needed by VCP/media; this
  *    fragment only adds APU-owned nodes.
@@ -24,6 +24,7 @@
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/memory/mediatek,mt6878-larb-port.h>
 
 &{/soc} {
 	apu_top: apu-top@1c000000 {
@@ -69,6 +70,8 @@
 	};
 
 	apusys_rv: apusys-rv@190e1000 {
+		#address-cells = <2>;
+		#size-cells = <2>;
 		compatible = "mediatek,mt6878-apusys-rv";
 		reg = <0 0x190e1000 0 0x1000>,		/* apu_mbox */
 		      <0 0x19001000 0 0x1000>,		/* md32_sysctrl */
@@ -99,7 +102,8 @@
 		mdla-coredump-buf-sz = <0x0>;
 		mvpu-coredump-buf-sz = <0x0>;
 		mvpu-sec-coredump-buf-sz = <0x0>;
-		/* iommus = <&apu_iommu 0>; -- enable with mtk_iommu MT6878 data */
+		dma-ranges = <0x0 0x0 0x0 0x0 0x1 0x0>;
+		iommus = <&apu_iommu M4U_L42_P1_APU_CODE>;
 		status = "disabled";
 
 		apu-ctrl {
@@ -178,7 +182,7 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		dma-ranges = <0x0 0x0 0x0 0x0 0x1 0x0>;
-		/* iommus = <&apu_iommu 0>; -- enable with mtk_iommu MT6878 data */
+		iommus = <&apu_iommu M4U_L42_P1_APU_CODE>;
 		status = "disabled";
 	};
 };

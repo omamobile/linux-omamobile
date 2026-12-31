@@ -63,10 +63,11 @@ properties:
 
   irq-gpio:
     description:
-      Legacy GPIO specifier for the amplifier interrupt/fault line. The
-      mainline driver leaves the line unmasked and does not request it as
-      an interrupt yet; the property is kept so downstream board trees can
-      be used unchanged.
+      GPIO specifier for the active-high amplifier interrupt/fault line.
+      The driver requests it as a threaded oneshot high-level interrupt,
+      logs SYSINT/SYSST, clears the interrupt status and stops the amplifier
+      on a fault. Optional on generic AW88xx parts, required for the
+      awinic,aw882xx-smartpa compatible.
     maxItems: 1
 
   aw-re-min:

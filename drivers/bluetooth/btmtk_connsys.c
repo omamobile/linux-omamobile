@@ -214,6 +214,7 @@ struct btmtk_connsys {
 	int irq;			/* BGF software IRQ (RX notify) */
 	struct sk_buff *rx_skb;		/* HCI frame being reassembled */
 	u32 rx_want;			/* bytes still needed for rx_skb */
+	u32 rx_drop;			/* payload bytes to skip after a bad frame */
 	u8 rx_hdr;			/* header bytes gathered so far */
 	u8 rx_tmp[BEIF_TEMP_BUF_SIZE];	/* drained chunk (rx thread only) */
 
@@ -737,6 +738,14 @@ static void btmtk_rx_bytes(struct btmtk_connsys *bt, const u8 *buf, u32 len)
 		u8 type;
 		u32 n;
 
+		if (bt->rx_drop) {
+			n = min(bt->rx_drop, len);
+			buf += n;
+			len -= n;
+			bt->rx_drop -= n;
+			continue;
+		}
+
 		if (!bt->rx_skb) {
 			type = *buf++;
 			len--;
@@ -768,6 +777,15 @@ static void btmtk_rx_bytes(struct btmtk_connsys *bt, const u8 *buf, u32 len)
 			u32 plen = h4[type].lsize == 2 ? get_unaligned_le16(h) : *h;
 
 			bt->rx_hdr = h4[type].hlen;
+			if (plen > skb_tailroom(bt->rx_skb)) {
+				dev_warn_ratelimited(bt->dev,
+						     "oversized H4 frame: type 0x%02x len %u\n",
+						     type, plen);
+				kfree_skb(bt->rx_skb);
+				bt->rx_skb = NULL;
+				bt->rx_drop = plen;
+				continue;
+			}
 			bt->rx_want = plen;
 			if (plen)
 				continue;
@@ -957,6 +975,7 @@ static int btmtk_hci_open(struct hci_dev *hdev)
 	bt->rx_skb = NULL;
 	bt->rx_hdr = 0;
 	bt->rx_want = 0;
+	bt->rx_drop = 0;
 
 	/* Clear any stale cause, then let the BGF software IRQ drive RX. */
 	bt_wr(bt, BGF_SW_IRQ_RESET, bt_rd(bt, BGF_SW_IRQ_STATUS));

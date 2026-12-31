@@ -1092,7 +1092,7 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct btmtk_connsys *bt;
-	phys_addr_t emi;
+	phys_addr_t emi, emi_size;
 	int ret;
 
 	bt = devm_kzalloc(dev, sizeof(*bt), GFP_KERNEL);
@@ -1121,6 +1121,10 @@ static int btmtk_connsys_probe(struct platform_device *pdev)
 	emi = mtk_connsys_emi_base(bt->cs);
 	if (!emi)
 		return -ENODEV;
+	emi_size = mtk_connsys_emi_size(bt->cs);
+	if (emi_size < BEIF_EMI_OFFSET + BEIF_EMI_SIZE)
+		return dev_err_probe(dev, -EINVAL,
+				     "connsys EMI too small for the BEIF ring\n");
 
 	bt->beif = devm_ioremap(dev, emi + BEIF_EMI_OFFSET, BEIF_EMI_SIZE);
 	if (!bt->beif)

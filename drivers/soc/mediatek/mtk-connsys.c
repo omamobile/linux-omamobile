@@ -338,6 +338,7 @@ struct mtk_connsys {
 	struct regulator_bulk_data common_supplies[ARRAY_SIZE(mtk_connsys_common_supplies)];
 	struct regulator_bulk_data rf_supplies[ARRAY_SIZE(mtk_connsys_rf_supplies)];
 	phys_addr_t emi_base;
+	phys_addr_t emi_size;
 	bool xtal_52m;
 
 	/* Protects the radio state */
@@ -1146,8 +1147,16 @@ static int mtk_connsys_clear_log_headers(struct mtk_connsys *cs)
 	int i;
 
 	for (i = 0; i < ARRAY_SIZE(mtk_connsys_log_headers); i++) {
-		hdr = ioremap(cs->emi_base + mtk_connsys_log_headers[i],
-			      CONNSYS_LOG_HEADER_SIZE);
+		u32 ofs = mtk_connsys_log_headers[i];
+
+		if (ofs > cs->emi_size ||
+		    cs->emi_size - ofs < CONNSYS_LOG_HEADER_SIZE) {
+			dev_err(cs->dev,
+				"log header 0x%x outside connsys EMI\n", ofs);
+			return -EINVAL;
+		}
+
+		hdr = ioremap(cs->emi_base + ofs, CONNSYS_LOG_HEADER_SIZE);
 		if (!hdr)
 			return -ENOMEM;
 		memset_io(hdr, 0, CONNSYS_LOG_HEADER_SIZE);
@@ -1169,6 +1178,16 @@ phys_addr_t mtk_connsys_emi_base(struct mtk_connsys *cs)
 	return cs->emi_base;
 }
 EXPORT_SYMBOL_GPL(mtk_connsys_emi_base);
+
+/**
+ * mtk_connsys_emi_size - size of the connsys EMI carveout
+ * @cs: connsys handle
+ */
+phys_addr_t mtk_connsys_emi_size(struct mtk_connsys *cs)
+{
+	return cs->emi_size;
+}
+EXPORT_SYMBOL_GPL(mtk_connsys_emi_size);
 
 static void mtk_connsys_put_device(void *data)
 {
@@ -1221,15 +1240,17 @@ static int mtk_connsys_get_emi_base(struct device *dev, struct mtk_connsys *cs)
 	struct device_node *np;
 	struct resource res;
 	const __be32 *prop;
+	u32 size;
 	int len, ret;
 
 	np = of_parse_phandle(dev->of_node, "memory-region", 0);
 	if (np) {
 		ret = of_address_to_resource(np, 0, &res);
 		of_node_put(np);
-		if (!ret && res.start) {
+		if (!ret && res.start && resource_size(&res)) {
 			cs->emi_base = res.start;
-			return 0;
+			cs->emi_size = resource_size(&res);
+			goto check;
 		}
 	}
 
@@ -1247,6 +1268,15 @@ static int mtk_connsys_get_emi_base(struct device *dev, struct mtk_connsys *cs)
 	if (len >= 8)
 		cs->emi_base = (cs->emi_base << 32) | be32_to_cpup(prop + 1);
 	if (!cs->emi_base)
+		return -EINVAL;
+
+	ret = of_property_read_u32(dev->of_node, "emi-size", &size);
+	if (ret || !size)
+		return -EINVAL;
+	cs->emi_size = size;
+
+check:
+	if (!cs->emi_size || cs->emi_base + cs->emi_size < cs->emi_base)
 		return -EINVAL;
 
 	return 0;
@@ -1283,7 +1313,7 @@ static int mtk_connsys_probe(struct platform_device *pdev)
 
 	ret = mtk_connsys_get_emi_base(dev, cs);
 	if (ret)
-		return dev_err_probe(dev, ret, "No memory-region or emi-addr\n");
+		return dev_err_probe(dev, ret, "No valid EMI region\n");
 
 	ret = mtk_connsys_clear_log_headers(cs);
 	if (ret)

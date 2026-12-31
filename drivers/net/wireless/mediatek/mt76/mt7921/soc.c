@@ -82,7 +82,6 @@
 /* Release manifest of the firmware loaded by the bootloader */
 #define SOC_EMI_FW_VER_OFFSET		0xb00024
 #define SOC_EMI_FW_VER_LEN		128
-#define SOC_EMI_SIZE			0xd00000
 
 /* ROM code commands */
 #define MCU_CMD_SOC_PHY_ACTION		0x08
@@ -990,10 +989,15 @@ static int mt7921_soc_nvram_send(struct mt792x_dev *dev)
 
 static void mt7921_soc_print_fw_version(struct mt792x_dev *dev)
 {
-	phys_addr_t emi = mtk_connsys_emi_base(to_soc_dev(dev)->cs);
+	struct mtk_connsys *cs = to_soc_dev(dev)->cs;
+	phys_addr_t emi = mtk_connsys_emi_base(cs);
+	phys_addr_t emi_size = mtk_connsys_emi_size(cs);
 	char ver[SOC_EMI_FW_VER_LEN + 1] = {};
 	void *p;
 	u32 ofs;
+
+	if (!emi || emi_size < SOC_EMI_FW_VER_OFFSET + sizeof(u32))
+		return;
 
 	p = memremap(emi + SOC_EMI_FW_VER_OFFSET, sizeof(u32), MEMREMAP_WC);
 	if (!p)
@@ -1002,7 +1006,8 @@ static void mt7921_soc_print_fw_version(struct mt792x_dev *dev)
 	memunmap(p);
 
 	/* Set by the firmware, so it may not be there yet */
-	if (!ofs || ofs > SOC_EMI_SIZE - SOC_EMI_FW_VER_LEN)
+	if (!ofs || emi_size < SOC_EMI_FW_VER_LEN ||
+	    ofs > emi_size - SOC_EMI_FW_VER_LEN)
 		return;
 
 	p = memremap(emi + ofs, SOC_EMI_FW_VER_LEN, MEMREMAP_WC);

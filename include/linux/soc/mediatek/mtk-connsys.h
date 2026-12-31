@@ -23,6 +23,7 @@ struct mtk_connsys *devm_mtk_connsys_get(struct device *dev);
 int mtk_connsys_power_on(struct mtk_connsys *cs, enum mtk_connsys_radio radio);
 void mtk_connsys_power_off(struct mtk_connsys *cs, enum mtk_connsys_radio radio);
 phys_addr_t mtk_connsys_emi_base(struct mtk_connsys *cs);
+phys_addr_t mtk_connsys_emi_size(struct mtk_connsys *cs);
 void mtk_connsys_bringup_begin(struct mtk_connsys *cs);
 void mtk_connsys_bringup_end(struct mtk_connsys *cs);
 #else
@@ -43,6 +44,11 @@ static inline void mtk_connsys_power_off(struct mtk_connsys *cs,
 }
 
 static inline phys_addr_t mtk_connsys_emi_base(struct mtk_connsys *cs)
+{
+	return 0;
+}
+
+static inline phys_addr_t mtk_connsys_emi_size(struct mtk_connsys *cs)
 {
 	return 0;
 }

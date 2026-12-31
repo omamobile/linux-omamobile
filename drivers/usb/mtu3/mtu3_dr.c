@@ -347,8 +347,14 @@ static void __ssusb_mode_sw_work(struct work_struct *work)
 	case USB_ROLE_HOST:
 		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 		mtu3_stop(mtu);
-		/* switch_port_to_host() enables VBUS before populating xHCI */
+		/*
+		 * HWRSCS SoCs enable VBUS inside switch_port_to_host() before
+		 * repopulating xHCI; legacy SoCs still rely on the caller to
+		 * enable the VBUS regulator after the port switch.
+		 */
 		switch_port_to_host(ssusb);
+		if (!ssusb->hwrscs_vers)
+			ssusb_set_vbus(otg_sx, 1);
 		ssusb->is_host = true;
 		break;
 	case USB_ROLE_DEVICE:

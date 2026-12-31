@@ -932,7 +932,7 @@ static int btmtk_wmt_cmd(struct btmtk_connsys *bt, u8 op, const u8 *param, u16 p
 	u8 buf[16];
 	int ret;
 
-	if (plen + 6 > sizeof(buf))
+	if (plen > sizeof(buf) - 7)
 		return -EINVAL;
 
 	/* HCI vendor command 0xFC6F wrapping the WMT header + param */

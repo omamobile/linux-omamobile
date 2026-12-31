@@ -258,6 +258,8 @@
 
 #define AW88261_CTL_MAX_VOL		(AW88261_MUTE_VOL / 2)
 #define AW88261_CTL_DEFAULT_VOL		(AW88261_CTL_MAX_VOL / 2)
+/* Default software ceiling for the PCM Playback Volume control (5 dB headroom). */
+#define AW88261_SAFE_MAX_VOL		340
 
 #define AW88261_I2STXEN_START_BIT	(6)
 #define AW88261_I2STXEN_BITS_LEN	(1)

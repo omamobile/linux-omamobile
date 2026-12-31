@@ -362,6 +362,30 @@
 &apu_iommu { status = "okay"; };
 &apusys_rv { status = "okay"; };
 
+/*
+ * Bring-up enable for the AP sensors and NFC; not runtime-validated
+ * end to end on oulu yet.  The GNSS node stays disabled in the
+ * connectivity fragment.
+ */
+&oulu_pio {
+	oulu_periph_i2c12_pins: periph-i2c12-pins {
+		pins-i2c12 {
+			pinmux = <PINMUX_GPIO24__FUNC_SCL12>,
+				 <PINMUX_GPIO55__FUNC_SDA12>;
+		};
+	};
+};
+&sx937x { status = "okay"; };
+&oulu_hall_phone_case_detect { status = "okay"; };
+&oulu_i2c12 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&oulu_periph_i2c12_pins>;
+};
+&nfc { status = "okay"; };
+&scp { status = "disabled"; };
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

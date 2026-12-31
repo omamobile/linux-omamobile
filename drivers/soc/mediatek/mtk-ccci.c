@@ -38,6 +38,7 @@
 #include <linux/bitfield.h>
 #include <linux/byteorder/generic.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -543,6 +544,8 @@ static const u32 exp_queue_size[CCIF_NUM_QUEUES] = {
 
 struct ccci_ring {
 	struct ccci_ringbuf_ctl __iomem *ctl;
+	u32 rx_len;			/* driver-owned ring geometry */
+	u32 tx_len;
 	u8 __iomem *rx_buf;
 	u8 __iomem *tx_buf;
 	spinlock_t tx_lock;
@@ -730,6 +733,9 @@ struct mtk_ccci {
 	struct miscdevice md_sta_misc;
 	bool ccb_ctrl_registered;
 	bool md_sta_registered;
+	bool removed;
+	atomic_t open_count;
+	struct completion all_closed;
 	struct kobject kobj;
 	bool kobj_added;
 	wait_queue_head_t state_wq;
@@ -745,6 +751,7 @@ static void ccci_recovery_work(struct work_struct *work);
 static int ccci_start(struct mtk_ccci *ccci);
 static int ccci_stop_user(struct mtk_ccci *ccci);
 static int ccci_aux_init(struct mtk_ccci *ccci);
+static void ccci_aux_cleanup(void *data);
 
 static void ccci_set_state(struct mtk_ccci *ccci, enum md_state state)
 {
@@ -784,11 +791,10 @@ static bool ccci_range_contains(u64 rbase, u64 rsize, u64 base, u64 size)
  * Check that [base, base + size) is covered by the LK modem memory
  * carveouts. The bootloader can split a modem allocation into several
  * adjacent mblocks, so merge all carveouts instead of requiring a single
- * one to contain the whole range. Other md_mem_layout blocks can also
- * describe sub-ranges of the same allocation (use_blocks).
+ * one to contain the whole range.
  */
 static bool ccci_md_mem_covered(const struct mtk_ccci *ccci, u64 base,
-				u64 size, bool use_blocks, int skip_blk)
+				u64 size)
 {
 	u64 cur = base, end, best, s, e;
 	int i;
@@ -804,19 +810,6 @@ static bool ccci_md_mem_covered(const struct mtk_ccci *ccci, u64 base,
 				continue;
 			if (s <= cur && e > best)
 				best = e;
-		}
-		if (use_blocks) {
-			for (i = 0; i < ccci->md_blk_num; i++) {
-				if (i == skip_blk)
-					continue;
-				s = ccci->md_blk[i].ap_phys;
-				if (check_add_overflow(s,
-						       (u64)ccci->md_blk[i].size,
-						       &e))
-					continue;
-				if (s <= cur && e > best)
-					best = e;
-			}
 		}
 		if (best == cur)
 			return false;
@@ -981,7 +974,7 @@ static int ccci_load_tags(struct mtk_ccci *ccci)
 	u32 count;
 	int len, ret;
 
-	if (!ccci->resv_found[0] || !ccci->resv[0].size) {
+	if (!ccci->tag_phys || !ccci->tag_carveout_size) {
 		dev_err(dev, "no bootloader tag carveout\n");
 		return -ENODEV;
 	}
@@ -1021,16 +1014,16 @@ static int ccci_load_tags(struct mtk_ccci *ccci)
 		base = le64_to_cpu(ccci->lk_info.tags_base);
 		size = le32_to_cpu(ccci->lk_info.tags_size);
 		if (!base || !size || size > CCCI_LK_TAGS_MAX_SIZE ||
-		    !ccci_range_contains(ccci->resv[0].base,
-					 ccci->resv[0].size, base, size)) {
+		    !ccci_range_contains(ccci->tag_phys,
+					 ccci->tag_carveout_size, base, size)) {
 			dev_err(dev, "LK tag area %#llx+%#zx outside the tag carveout\n",
 				(u64)base, size);
 			return -EINVAL;
 		}
 	} else {
 		/* Older/static DT: the tag table starts at the carveout base. */
-		base = ccci->resv[0].base;
-		size = min_t(size_t, ccci->resv[0].size,
+		base = ccci->tag_phys;
+		size = min_t(size_t, ccci->tag_carveout_size,
 			     CCCI_LK_TAGS_MAX_SIZE);
 		dev_info(dev, "no ccci,modem_info_v2; using the tag carveout %pa+%#zx\n",
 			 &base, size);
@@ -1075,21 +1068,21 @@ static int ccci_parse_smem_layout(struct mtk_ccci *ccci, const char *tag,
 {
 	const struct ccci_tag_smem_region *r;
 	const u32 *num;
-	u32 size, n, i, id, flags, ap_offset, rsize, md_offset;
+	u32 num_size, reg_size, n, i, id, flags, ap_offset, rsize, md_offset;
 	phys_addr_t base = cached ? ccci->c_smem_phys : ccci->nc_smem_phys;
 	size_t total = cached ? ccci->c_smem_size : ccci->nc_smem_size;
 	u64 ap_phy, end;
 
-	num = ccci_find_tag(ccci, num_tag, &size);
-	r = ccci_find_tag(ccci, tag, &size);
+	num = ccci_find_tag(ccci, num_tag, &num_size);
+	r = ccci_find_tag(ccci, tag, &reg_size);
 	if (!num || !r)
 		return -ENOENT;
-	if (size < sizeof(*num) || size < sizeof(*r))
+	if (num_size < sizeof(*num) || reg_size < sizeof(*r))
 		return -EINVAL;
 	n = le32_to_cpu(*num);
-	if (!n || n > size / sizeof(*r)) {
+	if (!n || n > reg_size / sizeof(*r)) {
 		dev_err(ccci->dev, "%s: bad region count %u (tag %u bytes)\n",
-			tag, n, size);
+			tag, n, reg_size);
 		return -EINVAL;
 	}
 
@@ -1162,7 +1155,7 @@ static int ccci_parse_md_mem_layout(struct mtk_ccci *ccci)
 	for (i = 0; i < n; i++) {
 		if (ccci->md_mem_num &&
 		    !ccci_md_mem_covered(ccci, ccci->md_blk[i].ap_phys,
-					 ccci->md_blk[i].size, true, i))
+					 ccci->md_blk[i].size))
 			dev_warn(ccci->dev,
 				 "md_mem_layout entry %u %pa+%#x outside an md_mem_usage carveout\n",
 				 i, &ccci->md_blk[i].ap_phys,
@@ -1208,8 +1201,7 @@ static int ccci_parse_tags(struct mtk_ccci *ccci)
 	if (ret)
 		return ret;
 	if (ccci->md_mem_num &&
-	    !ccci_md_mem_covered(ccci, ccci->md_mem_base, ccci->md_mem_size,
-				 false, -1))
+	    !ccci_md_mem_covered(ccci, ccci->md_mem_base, ccci->md_mem_size))
 		dev_warn(ccci->dev,
 			 "modem image %pa+%#x is not covered by LK md_mem_usage carveouts\n",
 			 &ccci->md_mem_base, ccci->md_mem_size);
@@ -1226,7 +1218,7 @@ static int ccci_parse_tags(struct mtk_ccci *ccci)
 				 md_img_size, ccci->md_mem_size);
 		else if (md_img_size && ccci->md_mem_num &&
 			 !ccci_md_mem_covered(ccci, ccci->md_mem_base,
-					      md_img_size, false, -1))
+					      md_img_size))
 			dev_warn(ccci->dev,
 				 "md1img %pa+%#x is not covered by LK md_mem_usage carveouts\n",
 				 &ccci->md_mem_base, md_img_size);
@@ -1279,6 +1271,8 @@ static int ccci_ring_init(struct mtk_ccci *ccci, struct ccci_ring *rings,
 		writel(RBF_FOOTER, b + len - 8);
 		writel(RBF_FOOTER, b + len - 4);
 		rings[i].ctl = (void __iomem *)(b + 8);
+		rings[i].rx_len = rx_size[i];
+		rings[i].tx_len = tx_size[i];
 		writel(rx_size[i], &rings[i].ctl->rx_length);
 		writel(tx_size[i], &rings[i].ctl->tx_length);
 		rings[i].rx_buf = b + 8 + sizeof(struct ccci_ringbuf_ctl);
@@ -1382,16 +1376,20 @@ static void ring_copy_to(u8 __iomem *buf, u32 pos, const u8 *src, u32 len,
 		memcpy_toio(buf, src + n, len - n);
 }
 
-/* Returns the length of the next packet (CCCI header included) or < 0 */
-static int ccci_ring_peek(struct ccci_ring *ring)
+/*
+ * Returns the length of the next packet (CCCI header included) or < 0.
+ * The ring length and offsets come from the driver-owned geometry; the
+ * shared control block is modem-writable and is never trusted for bounds.
+ */
+static int ccci_ring_peek(struct ccci_ring *ring, u32 *rd_out)
 {
 	u32 rd = readl(&ring->ctl->rx_read);
 	u32 wr = readl(&ring->ctl->rx_write);
-	u32 size = readl(&ring->ctl->rx_length);
+	u32 size = ring->rx_len;
 	u32 hdr[2], ftr[2], avail, fpos;
 	u64 pkg;
 
-	if (!size || rd >= size || wr >= size)
+	if (size < 16 || rd >= size || wr >= size)
 		return -EINVAL;
 	avail = wr >= rd ? wr - rd : wr + size - rd;
 	if (avail < 8 + 8 + sizeof(struct ccci_header))
@@ -1415,31 +1413,36 @@ static int ccci_ring_peek(struct ccci_ring *ring)
 	if (ftr[0] != PKG_FOOTER || ftr[1] != PKG_FOOTER)
 		return -EBADMSG;
 
+	*rd_out = rd;
 	return hdr[1];
 }
 
-static void ccci_ring_read(struct ccci_ring *ring, u8 *dst, u32 len)
+static int ccci_ring_read(struct ccci_ring *ring, u8 *dst, u32 len, u32 rd)
 {
-	u32 rd = readl(&ring->ctl->rx_read);
-	u32 size = readl(&ring->ctl->rx_length);
+	u32 size = ring->rx_len;
+
+	if (size < 16 || rd >= size || len < sizeof(struct ccci_header) ||
+	    len > size - 16)
+		return -EINVAL;
 
 	ring_copy_from(dst, ring->rx_buf, (rd + 8) % size, len, size);
-	rd = (ALIGN(rd + 8 + len + 8, 8)) % size;
+	rd = (u32)(ALIGN((u64)rd + 8 + len + 8, 8) % size);
 	mb();
 	writel(rd, &ring->ctl->rx_read);
+	return 0;
 }
 
 static int ccci_ring_write(struct ccci_ring *ring, const u8 *data, u32 len)
 {
 	u32 rd = readl(&ring->ctl->tx_read);
 	u32 wr = readl(&ring->ctl->tx_write);
-	u32 size = readl(&ring->ctl->tx_length);
+	u32 size = ring->tx_len;
 	u32 hdr[2] = { PKG_HEADER, len };
 	u32 ftr[2] = { PKG_FOOTER, PKG_FOOTER };
 	u32 need, space;
 	u64 need64;
 
-	if (!size || size < 16 || rd >= size || wr >= size || len > size - 16)
+	if (size < 16 || rd >= size || wr >= size || len > size - 16)
 		return -EINVAL;
 	need64 = ALIGN((u64)8 + len + 8, 8);
 	if (need64 >= size)
@@ -1540,20 +1543,63 @@ static void rt_append(u8 __iomem **p, u8 id, u8 support, const void *data,
 	}
 }
 
+static bool ccci_smem_ok(const struct mtk_ccci *ccci, int id, u32 min_size)
+{
+	return ccci->smem[id].valid && ccci->smem[id].size >= min_size;
+}
+
 static u8 ccci_ap_feature(struct mtk_ccci *ccci, int id)
 {
 	switch (id) {
-	case BOOT_INFO:
 	case EXCEPTION_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_MDCCCI_DBG,
+				    EE_SMEM_SIZE) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case CCIF_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_CCISM_MCU, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case CCISM_SHARE_MEMORY_EXP:
-	case MD_CONSYS_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_CCISM_MCU_EXP, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case CCB_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_CCB_CTRL, 1) &&
+		       ccci_smem_ok(ccci, SMEM_CCB_DHL, CCB_DATA_SIZE) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case DHL_RAW_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_CCB_DHL,
+				    CCB_DATA_REGION_SIZE + 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case LWA_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_LWA, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case DT_NETD_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_NETD, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case DT_USB_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_USB, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
 	case AUDIO_RAW_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_AUDIO, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
+	case NVRAM_CACHE_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_MD_NVRAM_CACHE, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
+	case AMMS_DRDI_COPY:
+		return ccci_smem_ok(ccci, SMEM_MD_DRDI, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
+	case MD_CONSYS_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_MD_CONSYS, 1) ?
+		       FEATURE_MUST_SUPPORT : FEATURE_NOT_SUPPORT;
+	case MD_USIP_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_RAW_USIP, 1) ?
+		       FEATURE_OPTIONAL_SUPPORT : FEATURE_NOT_SUPPORT;
+	case MD_WIFI_PROXY_SHARE_MEMORY:
+		return ccci_smem_ok(ccci, SMEM_MD_WIFI_PROXY, 1) ?
+		       FEATURE_OPTIONAL_SUPPORT : FEATURE_NOT_SUPPORT;
+	case MD_POST_DUMP:
+		return ccci_smem_ok(ccci, SMEM_MD_POST_DUMP, 1) ?
+		       FEATURE_OPTIONAL_SUPPORT : FEATURE_NOT_SUPPORT;
+	case BOOT_INFO:
 	case MISC_INFO_HIF_DMA_REMAP:
 	case MULTI_MD_MPU:
 	case MISC_INFO_RTC_32K_LESS:
@@ -1565,15 +1611,10 @@ static u8 ccci_ap_feature(struct mtk_ccci *ccci, int id)
 	case MISC_INFO_C2K:
 	case EE_AFTER_EPOF:
 	case AP_CCMNI_MTU:
-	case NVRAM_CACHE_SHARE_MEMORY:
-	case AMMS_DRDI_COPY:
 		return FEATURE_MUST_SUPPORT;
 	case MD_IMAGE_START_MEMORY:
-	case MD_USIP_SHARE_MEMORY:
 	case MD_MTEE_SHARE_MEMORY_ENABLE:
-	case MD_WIFI_PROXY_SHARE_MEMORY:
 	case MD_MEM_AP_VIEW_INF:
-	case MD_POST_DUMP:
 		return FEATURE_OPTIONAL_SUPPORT;
 	/* there is no SCP firmware to talk to */
 	case CCISM_SHARE_MEMORY:
@@ -1675,6 +1716,12 @@ static int ccci_prepare_runtime_data(struct mtk_ccci *ccci,
 			len = 16;
 			break;
 		case EXCEPTION_SHARE_MEMORY:
+			if (!ccci_smem_ok(ccci, SMEM_RAW_MDCCCI_DBG,
+					  EE_SMEM_SIZE)) {
+				dev_err(ccci->dev,
+					"exception shared memory too small\n");
+				return -EINVAL;
+			}
 			ccci_smem_info(ccci, SMEM_RAW_MDCCCI_DBG, d);
 			d[1] = EE_SMEM_SIZE;
 			len = 8;
@@ -1689,17 +1736,36 @@ static int ccci_prepare_runtime_data(struct mtk_ccci *ccci,
 			len = 8;
 			break;
 		case CCB_SHARE_MEMORY:
+			if (!ccci_smem_ok(ccci, SMEM_RAW_CCB_CTRL, 1) ||
+			    !ccci_smem_ok(ccci, SMEM_CCB_DHL, CCB_DATA_SIZE)) {
+				dev_err(ccci->dev,
+					"CCB shared memory missing or too small\n");
+				return -EINVAL;
+			}
 			ccci_smem_info(ccci, SMEM_RAW_CCB_CTRL, d);
 			ccci_smem_info(ccci, SMEM_CCB_DHL, d + 2);
 			d[3] = CCB_DATA_SIZE;
 			len = 16;
 			break;
-		case DHL_RAW_SHARE_MEMORY:
-			ccci_smem_info(ccci, SMEM_CCB_DHL, d);
-			d[0] += CCB_DATA_REGION_SIZE;
-			d[1] -= CCB_DATA_REGION_SIZE;
+		case DHL_RAW_SHARE_MEMORY: {
+			u32 addr;
+
+			if (!ccci_smem_ok(ccci, SMEM_CCB_DHL,
+					  CCB_DATA_REGION_SIZE + 1)) {
+				dev_err(ccci->dev,
+					"DHL shared memory missing or too small\n");
+				return -EINVAL;
+			}
+			addr = ccci->smem[SMEM_CCB_DHL].md_addr;
+			if (check_add_overflow(addr, (u32)CCB_DATA_REGION_SIZE,
+					       &addr))
+				return -EINVAL;
+			d[0] = addr;
+			d[1] = ccci->smem[SMEM_CCB_DHL].size -
+			       CCB_DATA_REGION_SIZE;
 			len = 8;
 			break;
+		}
 		case CCISM_SHARE_MEMORY:
 			ccci_smem_info(ccci, SMEM_CCISM_SCP, d);
 			len = 8;
@@ -2056,11 +2122,12 @@ static void ccci_rx_queue(struct mtk_ccci *ccci, int qno)
 	struct ccci_ring *ring = &ccci->rings[qno];
 	struct sk_buff *skb;
 	int len, budget = 64;
+	u32 rd;
 
-	if (!ring->ctl || !readl(&ring->ctl->rx_length))
+	if (!ring->ctl || !ring->rx_len)
 		return;
 	while (budget--) {
-		len = ccci_ring_peek(ring);
+		len = ccci_ring_peek(ring, &rd);
 		if (len == -EAGAIN)
 			return;
 		if (len < 0) {
@@ -2071,7 +2138,10 @@ static void ccci_rx_queue(struct mtk_ccci *ccci, int qno)
 		skb = alloc_skb(len, GFP_KERNEL);
 		if (!skb)
 			return;
-		ccci_ring_read(ring, skb_put(skb, len), len);
+		if (ccci_ring_read(ring, skb_put(skb, len), len, rd)) {
+			kfree_skb(skb);
+			return;
+		}
 		ccci_dispatch(ccci, skb);
 	}
 	/* more to do */
@@ -2168,6 +2238,24 @@ static irqreturn_t ccci_wdt_irq(int irq, void *data)
 
 /* Character devices */
 
+static void ccci_put(struct mtk_ccci *ccci)
+{
+	if (atomic_dec_and_test(&ccci->open_count))
+		complete(&ccci->all_closed);
+}
+
+static bool ccci_get(struct mtk_ccci *ccci)
+{
+	if (READ_ONCE(ccci->removed))
+		return false;
+	atomic_inc(&ccci->open_count);
+	if (READ_ONCE(ccci->removed)) {
+		ccci_put(ccci);
+		return false;
+	}
+	return true;
+}
+
 static bool ccci_port_tx_allowed(const struct ccci_port *port)
 {
 	const struct mtk_ccci *ccci = port->ccci;
@@ -2185,9 +2273,14 @@ static int ccci_port_open(struct inode *inode, struct file *file)
 {
 	struct ccci_port *port = container_of(file->private_data,
 					      struct ccci_port, misc);
+	struct mtk_ccci *ccci = port->ccci;
 
-	if (atomic_cmpxchg(&port->open, 0, 1))
+	if (!ccci_get(ccci))
+		return -ENODEV;
+	if (atomic_cmpxchg(&port->open, 0, 1)) {
+		ccci_put(ccci);
 		return -EBUSY;
+	}
 	file->private_data = port;
 	return stream_open(inode, file);
 }
@@ -2195,8 +2288,10 @@ static int ccci_port_open(struct inode *inode, struct file *file)
 static int ccci_port_release(struct inode *inode, struct file *file)
 {
 	struct ccci_port *port = file->private_data;
+	struct mtk_ccci *ccci = port->ccci;
 
 	atomic_set(&port->open, 0);
+	ccci_put(ccci);
 	return 0;
 }
 
@@ -2204,6 +2299,7 @@ static ssize_t ccci_port_read(struct file *file, char __user *buf,
 			      size_t count, loff_t *ppos)
 {
 	struct ccci_port *port = file->private_data;
+	struct mtk_ccci *ccci = port->ccci;
 	struct sk_buff *skb;
 	size_t len;
 	int ret;
@@ -2212,10 +2308,13 @@ static ssize_t ccci_port_read(struct file *file, char __user *buf,
 		skb = skb_dequeue(&port->rx_list);
 		if (skb)
 			break;
+		if (READ_ONCE(ccci->removed))
+			return -ENODEV;
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(port->rx_wq,
-					       !skb_queue_empty(&port->rx_list));
+					       !skb_queue_empty(&port->rx_list) ||
+					       READ_ONCE(ccci->removed));
 		if (ret)
 			return ret;
 	}
@@ -2251,6 +2350,8 @@ static ssize_t ccci_port_write(struct file *file, const char __user *buf,
 	void *data;
 	int ret;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	if (!ccci_port_tx_allowed(port))
 		return -ENODEV;
 
@@ -2292,8 +2393,11 @@ static ssize_t ccci_port_write(struct file *file, const char __user *buf,
 static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
 {
 	struct ccci_port *port = file->private_data;
+	struct mtk_ccci *ccci = port->ccci;
 	__poll_t mask = 0;
 
+	if (READ_ONCE(ccci->removed))
+		return EPOLLHUP | EPOLLERR;
 	poll_wait(file, &port->rx_wq, wait);
 	if (!skb_queue_empty(&port->rx_list))
 		mask |= EPOLLIN | EPOLLRDNORM;
@@ -2433,8 +2537,19 @@ static long ccci_port_ioctl(struct file *file, unsigned int cmd,
 	struct mtk_ccci *ccci = port->ccci;
 	void __user *uarg = (void __user *)arg;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
+
 	switch (cmd) {
-	case CCCI_IOC_GET_MD_STATE: {
+	case CCCI_IOC_LEGACY_RPC_BUF_INDEX:
+		return 0;
+	case CCCI_IOC_LEGACY_RPC_CMD: {
+		__u32 zero = 0;
+
+		return copy_to_user(uarg, &zero, sizeof(zero)) ? -EFAULT : 0;
+	}
+	case CCCI_IOC_GET_MD_STATE:
+	case CCCI_IOC_LEGACY_GET_MD_STATE: {
 		__u32 state = READ_ONCE(ccci->state);
 
 		return copy_to_user(uarg, &state, sizeof(state)) ? -EFAULT : 0;
@@ -2495,6 +2610,8 @@ static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long size = vma->vm_end - vma->vm_start;
 	phys_addr_t phys;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	if (port->rx_ch != CCCI_RPC_RX || !ccci->smem[SMEM_MD_DRDI].valid ||
 	    ccci->smem[SMEM_MD_DRDI].cached || vma->vm_pgoff || !size ||
 	    size > PAGE_ALIGN(ccci->smem[SMEM_MD_DRDI].size))
@@ -3422,22 +3539,23 @@ static void ccci_supplies_set(struct mtk_ccci *ccci)
 	}
 }
 
-static void ccci_clocks(struct mtk_ccci *ccci, bool on)
+static int ccci_clocks(struct mtk_ccci *ccci, bool on)
 {
 	int ret;
 
 	if (!ccci->num_clks || ccci->clks_on == on)
-		return;
+		return 0;
 	if (on) {
 		ret = clk_bulk_prepare_enable(ccci->num_clks, ccci->clks);
 		if (ret) {
 			dev_err(ccci->dev, "clocks on failed: %d\n", ret);
-			return;
+			return ret;
 		}
 	} else {
 		clk_bulk_disable_unprepare(ccci->num_clks, ccci->clks);
 	}
 	ccci->clks_on = on;
+	return 0;
 }
 
 static int ccci_md_power_off(struct mtk_ccci *ccci)
@@ -3498,6 +3616,12 @@ static int ccci_md_power_on(struct mtk_ccci *ccci)
 	writel(val & ~MD_EXT_BUCK_ISO, ccci->spm + SPM_MD_EXT_BUCK_ISO);
 	val = readl(ccci->spm + SPM_MD_PWR_CON);
 	writel(val | PWR_ON, ccci->spm + SPM_MD_PWR_CON);
+	/*
+	 * From here on the modem rail is being powered, so a timeout must
+	 * make the caller run the power-off path instead of dropping the
+	 * modem with clocks disabled.
+	 */
+	ccci->modem_powered = true;
 	ret = readl_poll_timeout(ccci->spm + SPM_MD_PWR_CON, val, val & PWR_ACK,
 				 10, 100000);
 	if (ret) {
@@ -3518,7 +3642,6 @@ static int ccci_md_power_on(struct mtk_ccci *ccci)
 		}
 	}
 
-	ccci->modem_powered = true;
 	return 0;
 }
 
@@ -3560,10 +3683,16 @@ static int ccci_stop_locked(struct mtk_ccci *ccci)
 	ccci_dpmaif_stop(ccci);
 	if (ccci->modem_powered)
 		ret = ccci_md_power_off(ccci);
-	ccci_clocks(ccci, false);
-	if (ccci->ccif_clk_held) {
-		ccci_smc(CCIF_CLK_RELEASE, 0, &res);
-		ccci->ccif_clk_held = false;
+	if (ret) {
+		dev_err(ccci->dev,
+			"keeping modem clocks on, power-off failed: %d\n",
+			ret);
+	} else {
+		ccci_clocks(ccci, false);
+		if (ccci->ccif_clk_held) {
+			ccci_smc(CCIF_CLK_RELEASE, 0, &res);
+			ccci->ccif_clk_held = false;
+		}
 	}
 	ccci_set_state(ccci, ret ? MD_STATE_FAILED : MD_STATE_STOPPED);
 	return ret;
@@ -3610,7 +3739,7 @@ static int ccci_start(struct mtk_ccci *ccci)
 	struct arm_smccc_res res;
 	unsigned long rom = ~0UL;
 	bool first;
-	int i, ret;
+	int i, ret, perr;
 
 	if (!mutex_trylock(&ccci->lock))
 		return -EBUSY;
@@ -3630,7 +3759,9 @@ static int ccci_start(struct mtk_ccci *ccci)
 	ccci->ee_rec_ok = false;
 	ccci->last_rx_size = 0;
 
-	ccci_clocks(ccci, true);
+	ret = ccci_clocks(ccci, true);
+	if (ret)
+		goto fail;
 	ret = ccci_rings_setup(ccci);
 	if (ret) {
 		dev_err(ccci->dev, "ring setup failed: %d\n", ret);
@@ -3726,13 +3857,24 @@ static int ccci_start(struct mtk_ccci *ccci)
 fail:
 	ccci_irqs(ccci, false);
 	ccci_wdt_irq_enable(ccci, false);
+	cancel_work_sync(&ccci->rx_work);
 	ccci_dpmaif_stop(ccci);
-	if (ccci->modem_powered)
-		ccci_md_power_off(ccci);
-	ccci_clocks(ccci, false);
-	if (ccci->ccif_clk_held) {
-		ccci_smc(CCIF_CLK_RELEASE, 0, &res);
-		ccci->ccif_clk_held = false;
+	if (ccci->modem_powered) {
+		perr = ccci_md_power_off(ccci);
+		if (perr) {
+			dev_err(ccci->dev,
+				"power-off after start failure failed: %d\n",
+				perr);
+			if (!ret)
+				ret = perr;
+		}
+	}
+	if (!ccci->modem_powered) {
+		ccci_clocks(ccci, false);
+		if (ccci->ccif_clk_held) {
+			ccci_smc(CCIF_CLK_RELEASE, 0, &res);
+			ccci->ccif_clk_held = false;
+		}
 	}
 	if (ccci->state != MD_STATE_EXCEPTION)
 		ccci_set_state(ccci, ret == -EIO &&
@@ -3916,8 +4058,10 @@ static int ccci_scan_reserved(struct mtk_ccci *ccci)
 	int ret = 0;
 
 	parent = of_find_node_by_path("/reserved-memory");
-	if (!parent)
-		return -ENODEV;
+	if (!parent) {
+		dev_dbg(ccci->dev, "no /reserved-memory node\n");
+		return 0;
+	}
 
 	for_each_available_child_of_node_scoped(parent, np) {
 		struct resource r;
@@ -3962,11 +4106,9 @@ static int ccci_scan_reserved(struct mtk_ccci *ccci)
 	if (ret)
 		return ret;
 	for (int i = 0; i < ARRAY_SIZE(ccci_resv_compat); i++) {
-		if (!ccci->resv_found[i]) {
-			dev_info(ccci->dev, "no %s carveout\n",
-				 ccci_resv_compat[i]);
-			return -ENODEV;
-		}
+		if (!ccci->resv_found[i])
+			dev_dbg(ccci->dev, "no %s carveout in /reserved-memory\n",
+				ccci_resv_compat[i]);
 	}
 	if (!ccci->md_mem_num)
 		dev_warn(ccci->dev, "no mediatek,md_mem_usage carveout from LK\n");
@@ -3984,6 +4126,8 @@ static int ccci_resv_lookup(struct mtk_ccci *ccci, int idx, phys_addr_t *phys,
 	struct device_node *rnp;
 	struct resource r;
 
+	if (idx < 0 || idx >= ARRAY_SIZE(ccci->resv_found))
+		return -EINVAL;
 	rnp = of_parse_phandle(ccci->dev->of_node, "memory-region", idx);
 	if (rnp) {
 		u64 b, sz;
@@ -4055,9 +4199,10 @@ static void ccci_check_firmware(struct mtk_ccci *ccci)
 	release_firmware(fw);
 }
 
-static void *ccci_map_region(struct mtk_ccci *ccci, int idx, phys_addr_t *phys,
-			     size_t *size)
+static void __iomem *ccci_map_region(struct mtk_ccci *ccci, int idx,
+				     phys_addr_t *phys, size_t *size)
 {
+	void __iomem *addr;
 	int ret;
 
 	ret = ccci_resv_lookup(ccci, idx, phys, size);
@@ -4065,10 +4210,18 @@ static void *ccci_map_region(struct mtk_ccci *ccci, int idx, phys_addr_t *phys,
 		return ERR_PTR(ret);
 	if (!*size)
 		return ERR_PTR(-EINVAL);
-	return devm_ioremap_wc(ccci->dev, *phys, *size);
+	addr = devm_ioremap_wc(ccci->dev, *phys, *size);
+	if (!addr)
+		return ERR_PTR(-ENOMEM);
+	return addr;
 }
 
-/* Registers owned by the clock and power domain drivers */
+/*
+ * Shared register blocks that are also mapped by the clock and power-domain
+ * drivers. The MT6878 scpsys driver has no MD power domain and topckgen has no
+ * MD clock-mode control, so the modem power/clock sequences still program the
+ * bootloader-initialized registers through these mappings.
+ */
 static void __iomem *ccci_ioremap_shared(struct platform_device *pdev,
 					 const char *name)
 {
@@ -4095,6 +4248,8 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 	init_waitqueue_head(&ccci->state_wq);
 	INIT_WORK(&ccci->rx_work, ccci_rx_work);
 	INIT_WORK(&ccci->recovery_work, ccci_recovery_work);
+	atomic_set(&ccci->open_count, 1);
+	init_completion(&ccci->all_closed);
 	platform_set_drvdata(pdev, ccci);
 
 	for (i = 0; i < ARRAY_SIZE(ccci->supply); i++) {
@@ -4261,23 +4416,50 @@ static void mtk_ccci_remove(struct platform_device *pdev)
 	struct mtk_ccci *ccci = platform_get_drvdata(pdev);
 	int i;
 
+	WRITE_ONCE(ccci->removed, true);
+
 	mutex_lock(&ccci->lock);
 	if (ccci->irqs_on || ccci->modem_powered || ccci->dpmaif_up)
 		ccci_stop_locked(ccci);
 	mutex_unlock(&ccci->lock);
+
+	ccci_irqs(ccci, false);
+	ccci_wdt_irq_enable(ccci, false);
+	cancel_work_sync(&ccci->rx_work);
 	cancel_work_sync(&ccci->recovery_work);
 
 	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++) {
 		misc_deregister(&ccci->ports[i].misc);
 		skb_queue_purge(&ccci->ports[i].rx_list);
+		wake_up_interruptible_all(&ccci->ports[i].rx_wq);
 	}
-	cancel_work_sync(&ccci->rx_work);
+	ccci_aux_cleanup(ccci);
+	wake_up_all(&ccci->state_wq);
 	ccci_net_exit(ccci);
+
+	if (!atomic_dec_and_test(&ccci->open_count))
+		wait_for_completion(&ccci->all_closed);
 }
 
-static int ccci_aux_open(struct inode *inode, struct file *file)
+static int ccci_ccb_open(struct inode *inode, struct file *file)
 {
+	struct miscdevice *misc = file->private_data;
+	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
+					     ccb_ctrl_misc);
+
+	if (!ccci_get(ccci))
+		return -ENODEV;
 	return stream_open(inode, file);
+}
+
+static int ccci_ccb_release(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
+					     ccb_ctrl_misc);
+
+	ccci_put(ccci);
+	return 0;
 }
 
 static long ccci_ccb_ioctl(struct file *file, unsigned int cmd,
@@ -4287,6 +4469,8 @@ static long ccci_ccb_ioctl(struct file *file, unsigned int cmd,
 	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
 					     ccb_ctrl_misc);
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	return ccci_common_ioctl(ccci, cmd, arg);
 }
 
@@ -4299,6 +4483,8 @@ static int ccci_ccb_mmap(struct file *file, struct vm_area_struct *vma)
 	unsigned long size = vma->vm_end - vma->vm_start;
 	u32 ccb_size;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	if (!ccci_ccb_smem(ccci, &phys, &ccb_size) || vma->vm_pgoff || !size ||
 	    size > PAGE_ALIGN(ccb_size) || !IS_ALIGNED(phys, PAGE_SIZE))
 		return -EINVAL;
@@ -4309,12 +4495,34 @@ static int ccci_ccb_mmap(struct file *file, struct vm_area_struct *vma)
 
 static const struct file_operations ccci_ccb_fops = {
 	.owner = THIS_MODULE,
-	.open = ccci_aux_open,
+	.open = ccci_ccb_open,
+	.release = ccci_ccb_release,
 	.unlocked_ioctl = ccci_ccb_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 	.mmap = ccci_ccb_mmap,
 	.llseek = noop_llseek,
 };
+
+static int ccci_md_sta_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
+					     md_sta_misc);
+
+	if (!ccci_get(ccci))
+		return -ENODEV;
+	return stream_open(inode, file);
+}
+
+static int ccci_md_sta_release(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
+					     md_sta_misc);
+
+	ccci_put(ccci);
+	return 0;
+}
 
 static ssize_t ccci_md_sta_read(struct file *file, char __user *buf,
 				size_t count, loff_t *ppos)
@@ -4325,6 +4533,8 @@ static ssize_t ccci_md_sta_read(struct file *file, char __user *buf,
 	char tmp[16];
 	int len;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	len = scnprintf(tmp, sizeof(tmp), "md1:%d\n",
 			READ_ONCE(ccci->state) == MD_STATE_READY ? 4 : 0);
 	return simple_read_from_buffer(buf, count, ppos, tmp, len);
@@ -4337,12 +4547,15 @@ static long ccci_md_sta_ioctl(struct file *file, unsigned int cmd,
 	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
 					     md_sta_misc);
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	return ccci_common_ioctl(ccci, cmd, arg);
 }
 
 static const struct file_operations ccci_md_sta_fops = {
 	.owner = THIS_MODULE,
-	.open = ccci_aux_open,
+	.open = ccci_md_sta_open,
+	.release = ccci_md_sta_release,
 	.read = ccci_md_sta_read,
 	.unlocked_ioctl = ccci_md_sta_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
@@ -4420,12 +4633,18 @@ static void ccci_aux_cleanup(void *data)
 {
 	struct mtk_ccci *ccci = data;
 
-	if (ccci->md_sta_registered)
+	if (ccci->md_sta_registered) {
 		misc_deregister(&ccci->md_sta_misc);
-	if (ccci->ccb_ctrl_registered)
+		ccci->md_sta_registered = false;
+	}
+	if (ccci->ccb_ctrl_registered) {
 		misc_deregister(&ccci->ccb_ctrl_misc);
-	if (ccci->kobj_added)
+		ccci->ccb_ctrl_registered = false;
+	}
+	if (ccci->kobj_added) {
 		kobject_put(&ccci->kobj);
+		ccci->kobj_added = false;
+	}
 }
 
 static int ccci_aux_init(struct mtk_ccci *ccci)

@@ -20,9 +20,11 @@
  *
  * Disabled by default: enable only through a bring-up overlay after the
  * core clocks, PMIC rails, storage guard and backups are verified. The
- * driver takes the modem power domain, topckgen and SPM registers directly
- * (the bootloader leaves them programmed); reconcile with the scpsys/clock
- * drivers when those land.
+ * MT6878 scpsys driver does not model the modem (MD) power domain and the
+ * topckgen clock driver has no MD clock-mode control yet, so the driver
+ * still programs the bootloader-initialized SPM/TOPCKGEN MD power and
+ * clock-mode registers directly; reconcile with those drivers once MD
+ * power-domain and clock support lands.
  */
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>

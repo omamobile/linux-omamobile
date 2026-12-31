@@ -15,8 +15,9 @@
  * TF-A GPS common_on sequence, boots the GPS L1 DSP, enables the USRT and
  * services the link0 MCUB mailbox IRQ for the DSP->AP handshake. It waits for
  * RAMCODE_READY and then tears the DSP and the common domain back down, so
- * the probe leaves the hardware off. Hardware bring-up is gated behind the
- * probe_power module parameter. The GNSS data link is not implemented yet.
+ * the probe leaves the hardware off. The GPS EMI base is read from the
+ * bootloader-patched "emi-addr" property; hardware bring-up is gated behind
+ * the probe_power module parameter. The GNSS data link is not implemented yet.
  *
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  */
@@ -70,12 +71,10 @@
 #define GPS_SMC_SET_FLAG_MAGIC		0xdb9db9
 
 /*
- * GPS reserved EMI, carved by the (stock) bootloader at this fixed base; the
- * secure common_on programs the conn_infra EMI remap with its top 20 bits
- * (of the 36-bit physical address, aligned to a 64KB boundary). Matches the
- * stock "emi-addr" of the gps@18c00000 node.
+ * The secure common_on programs the conn_infra EMI remap with the top 20
+ * bits of the 36-bit GPS EMI physical base (64KB aligned), read from the
+ * bootloader-patched "emi-addr" property of the gps node.
  */
-#define GPS_EMI_PHYS_BASE		0x88a00000ULL
 #define GPS_EMI_REMAP_BASE_MASK		0xfffff0000ULL
 
 /* conn_infra registers, offsets into the "conn_infra" window (0x18000000) */
@@ -89,6 +88,7 @@ struct mtk_gnss {
 	struct device *dev;
 	struct mtk_connsys *cs;
 	void __iomem *conn;
+	phys_addr_t emi_base;
 	int irq_mcub;			/* link0 MCUB mailbox IRQ (SPI 381) */
 	struct completion ramcode;	/* completed when the DSP posts RAMCODE_READY */
 };
@@ -254,7 +254,7 @@ static int mtk_gnss_power_probe(struct mtk_gnss *gnss)
 	/* EMI remap (part2): program the conn_infra remap with the GPS
 	 * reserved-memory base (top 20 bits of the 36-bit, 64KB-aligned addr).
 	 */
-	emi_20msb = (u32)((GPS_EMI_PHYS_BASE & GPS_EMI_REMAP_BASE_MASK) >> 16);
+	emi_20msb = (u32)((gnss->emi_base & GPS_EMI_REMAP_BASE_MASK) >> 16);
 	gps_smc(GPS_SMC_COMMON_ON_PART2, emi_20msb, 0, NULL);
 
 	/* part3 */
@@ -349,11 +349,30 @@ err_flag:
 	return -EIO;
 }
 
+static int mtk_gnss_get_emi_base(struct device *dev, struct mtk_gnss *gnss)
+{
+	const __be32 *prop;
+	int len;
+
+	prop = of_get_property(dev->of_node, "emi-addr", &len);
+	if (!prop || len < sizeof(*prop))
+		return -EINVAL;
+
+	gnss->emi_base = be32_to_cpup(prop);
+	if (len >= 8)
+		gnss->emi_base = (gnss->emi_base << 32) | be32_to_cpup(prop + 1);
+	if (!gnss->emi_base)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int mtk_gnss_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mtk_gnss *gnss;
 	struct resource *res;
+	int ret;
 
 	gnss = devm_kzalloc(dev, sizeof(*gnss), GFP_KERNEL);
 	if (!gnss)
@@ -364,6 +383,10 @@ static int mtk_gnss_probe(struct platform_device *pdev)
 	if (IS_ERR(gnss->cs))
 		return dev_err_probe(dev, PTR_ERR(gnss->cs),
 				     "failed to get connsys\n");
+
+	ret = mtk_gnss_get_emi_base(dev, gnss);
+	if (ret)
+		return dev_err_probe(dev, ret, "no valid emi-addr\n");
 
 	/*
 	 * The conn_infra window overlaps the one the connsys/WiFi/BT drivers

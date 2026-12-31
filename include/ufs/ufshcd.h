@@ -385,6 +385,8 @@ struct ufshcd_tx_eq_params {
  *                     variant specific Uni-Pro initialization.
  * @link_startup_notify: called before and after Link startup is carried out
  *                       to allow variant specific Uni-Pro initialization.
+ * @prepare_link_startup: called before each link startup command. An error
+ *                        aborts the current link startup without issuing it.
  * @negotiate_pwr_mode: called to negotiate power mode.
  * @pwr_change_notify: called before and after a power mode change
  *			is carried out to allow vendor spesific capabilities
@@ -435,6 +437,7 @@ struct ufs_hba_variant_ops {
 				     enum ufs_notify_change_status);
 	int	(*link_startup_notify)(struct ufs_hba *,
 				       enum ufs_notify_change_status);
+	int	(*prepare_link_startup)(struct ufs_hba *hba);
 	int	(*negotiate_pwr_mode)(struct ufs_hba *hba,
 				      const struct ufs_pa_layer_attr *desired_pwr_mode,
 				      struct ufs_pa_layer_attr *final_params);
@@ -817,6 +820,9 @@ enum ufshcd_quirks {
 	 * allowed by M-PHY spec ver 6.0.
 	 */
 	UFSHCD_QUIRK_EXTENDED_TX_EQTR_ADAPT_LENGTH_L0L1L2L3	= 1 << 28,
+
+	/* Verify bRefClkFreq against the host clock without changing it. */
+	UFSHCD_QUIRK_READ_ONLY_REF_CLK				= 1 << 29,
 };
 
 enum ufshcd_caps {
@@ -1066,10 +1072,25 @@ enum ufshcd_mcq_opr {
  * @complete_put: whether or not to call ufshcd_rpm_put() from inside
  *	ufshcd_resume_complete()
  * @scsi_host_added: indicates that scsi_add_host() has been called
+ * @link_query_only: use the dedicated transfer slot in a link test
+ * @link_inquiry_done: armed completion for the link test INQUIRY IRQ
+ * @link_gpt_reads: GPT metadata requests consumed by the scan
+ * @link_gpt_last_lba: capacity-checked backup GPT header location
+ * @link_gpt_backup_entries_lba: entry-array start from the checked backup header
+ * @link_gpt_entry_blocks: checked size of a GPT entry array in blocks
+ * @link_gpt_partitions: used entries in the validated primary array
+ * @link_gpt_failed: whether any GPT scan request was refused or failed
+ * @link_diag_part_start: validated start LBA of the diagnostic partition
+ * @link_diag_part_blocks: validated length in blocks of the diagnostic partition
+ * @link_diag_partno: validated GPT slot plus one for the diagnostic partition
+ * @link_diag_read_bio: exact block request permitted by the GPT diagnostic
+ * @link_diag_ro_blocks: live capacity in 4 KiB blocks for the disk diagnostic
+ * @link_scsi_phase: one-command dispatch state for the SCSI midlayer test
  * @mcq_sup: is mcq supported by UFSHC
  * @lsdb_sup: LSDBS capability
  * @mcq_enabled: is mcq ready to accept requests
  * @mcq_esi_enabled: is mcq ESI configured
+ * @mcq_esi_res: devres group owning variant completion interrupts
  * @mcq_base: Multi circular queue registers base address
  * @uhq: array of supported hardware queues
  * @mcq_opr: MCQ operation and runtime registers
@@ -1251,10 +1272,33 @@ struct ufs_hba {
 	unsigned int nr_queues[HCTX_MAX_TYPES];
 	bool complete_put;
 	bool scsi_host_added;
+	bool link_query_only;
+	struct completion *link_inquiry_done;
+	int link_scsi_phase;
+#ifdef CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG
+	u64 link_diag_ro_blocks;
+#endif
+#ifdef CONFIG_SCSI_UFS_MALIBU_BLOCK_READ_DIAG
+	struct bio *link_diag_read_bio;
+#endif
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	u32 link_diag_part_start;
+	u32 link_diag_part_blocks;
+	u8 link_diag_partno;
+#endif
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	unsigned long link_gpt_reads;
+	u32 link_gpt_last_lba;
+	u32 link_gpt_backup_entries_lba;
+	u8 link_gpt_entry_blocks;
+	u8 link_gpt_partitions;
+	bool link_gpt_failed;
+#endif
 	bool mcq_sup;
 	bool lsdb_sup;
 	bool mcq_enabled;
 	bool mcq_esi_enabled;
+	void *mcq_esi_res;
 	void __iomem *mcq_base;
 	struct ufs_hw_queue *uhq;
 	struct ufshcd_mcq_opr_info_t mcq_opr[OPR_MAX];
@@ -1492,6 +1536,9 @@ void ufshcd_disable_irq(struct ufs_hba *hba);
 int ufshcd_alloc_host(struct device *, struct ufs_hba **);
 int ufshcd_hba_enable(struct ufs_hba *hba);
 int ufshcd_init(struct ufs_hba *, void __iomem *, unsigned int);
+int ufshcd_probe_link(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq);
+int ufshcd_probe_link_hibern8(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq,
+			      void (*report)(struct ufs_hba *hba, int link_err, int hibern8_err));
 int ufshcd_link_recovery(struct ufs_hba *hba);
 int ufshcd_make_hba_operational(struct ufs_hba *hba);
 void ufshcd_remove(struct ufs_hba *);

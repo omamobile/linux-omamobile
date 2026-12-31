@@ -91,6 +91,19 @@ config PHY_ECONET_PCIE
 	  callback for PCIe GEN1 and GEN2 ports. This PHY is found on
 	  EcoNet SoCs including EN751221 and EN7528.
 
+config PHY_GOOGLE_MALIBU_CDPHY
+	tristate "Google Malibu display C/D-PHY scaffold"
+	depends on OF && (ARM64 || COMPILE_TEST)
+	select GENERIC_PHY
+	help
+	  Register the DSI0 PHY provider on Google Malibu.
+	  This bring-up scaffold does not program hardware or enable DSI output.
+	  It does take and keep the reference clock enabled from probe on, so the
+	  block is clocked before the ops are implemented; the clock is only
+	  released by devres at unbind.
+	  PHY initialization and power-on fail until those operations are implemented.
+	  To build the provider as a module, choose M here.
+
 config PHY_GOOGLE_USB
 	tristate "Google Tensor SoC USB PHY driver"
 	select GENERIC_PHY
@@ -100,7 +113,9 @@ config PHY_GOOGLE_USB
 	  the G5 generation (Laguna). This driver provides the PHY interfaces
 	  to interact with the SNPS eUSB2 and USB 3.2/DisplayPort Combo PHY,
 	  both of which are integrated with the DWC3 USB DRD controller.
-	  This driver currently supports USB high-speed.
+	  This driver currently supports USB high-speed on Laguna and Malibu.
+	  Malibu's role switch needs USB_ROLE_SWITCH; without it the PHY still
+	  drives the link and only the repeater role is left alone.
 
 config USB_LGM_PHY
 	tristate "INTEL Lightning Mountain USB PHY Driver"
@@ -167,10 +182,12 @@ config PHY_TI_TUSB2E11
 	depends on OF
 	select GENERIC_PHY
 	select REGMAP_I2C
+	select USB_ROLE_SWITCH
 	help
 	  Enable this to support the TI TUSB2E11 eUSB2 to USB 2.0 repeater,
 	  as on the Google Pixel 9a. It powers the repeater, enables its port
-	  and writes the board's signal tuning.
+	  and writes the board's signal tuning. With usb-role-switch it is the
+	  port's role switch instead, and the three role supplies gate it.
 
 config PHY_XGENE
 	tristate "APM X-Gene 15Gbps PHY support"

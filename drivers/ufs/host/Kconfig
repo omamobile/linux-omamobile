@@ -38,6 +38,176 @@ config SCSI_UFSHCD_PLATFORM
 
 	  If unsure, say N.
 
+config SCSI_UFS_MALIBU
+	bool "Google Malibu UFS link diagnostic"
+	depends on SCSI_UFSHCD_PLATFORM=y && COMMON_CLK_GOOGLE_MALIBU_CPM=y
+	depends on GPIOLIB && PINCTRL
+	depends on ARM_SMMU_V3 && IOMMU_DMA
+	help
+	  Build the Google Tensor G6 Malibu UFS bring-up code.
+	  The code sets up the device supplies and GPIOs, checks
+	  bootloader calibration data and programs the local UniPro
+	  attributes before a synchronous link test. It releases the clock
+	  votes only after Hibern8 and PHY power-state checks. On an
+	  unqualified exit it keeps the acquired votes for this boot.
+	  The diagnostic does not register a SCSI host or storage.
+
+	  If unsure, say N.
+
+config SCSI_UFS_MALIBU_HIBERN8_GATING_DIAG
+	bool "Test stock Grizzly M-PHY Hibern8 gating"
+	depends on SCSI_UFS_MALIBU && COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_PREP_RELEASE
+	help
+	  Apply the stock D1 local M-PHY Hibern8 gating attribute
+	  after link startup and test one explicit Hibern8 entry.
+	  Keep the existing Deep H8 release guard and leave the host
+	  without transfer queues or SCSI devices.
+	  Leave disabled except when testing Grizzly diagnostics.
+
+config SCSI_UFS_MALIBU_QUERY_DIAG
+	bool "Test Grizzly device management before SCSI discovery"
+	depends on SCSI_UFS_MALIBU_HIBERN8_GATING_DIAG
+	help
+	  Use one polled legacy transfer slot to send a NOP and read
+	  bRefClkFreq on the Grizzly link diagnostic. Do not register
+	  a SCSI host or start task management, scanning or recovery.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_DEVICE_INIT_DIAG
+	bool "Test Grizzly fDeviceInit before SCSI discovery"
+	depends on SCSI_UFS_MALIBU_QUERY_DIAG
+	help
+	  After the clock query passes, issue one fDeviceInit SET
+	  and wait for the device to clear that flag. Continue with
+	  the link-only teardown and do not enumerate any LUNs.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_SCSI_INQUIRY_DIAG
+	bool "Test one Grizzly SCSI INQUIRY before discovery"
+	depends on SCSI_UFS_MALIBU_DEVICE_INIT_DIAG
+	help
+	  After the device clears fDeviceInit, send a standard 36-byte
+	  INQUIRY to LUN 0 over the polled link diagnostic slot. Validate
+	  the response without registering a SCSI host or scanning for disks.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_INQUIRY_IRQ_DIAG
+	bool "Require a transfer IRQ for the Grizzly INQUIRY test"
+	depends on SCSI_UFS_MALIBU_SCSI_INQUIRY_DIAG
+	help
+	  Keep the preflight commands polled and wait for the single INQUIRY
+	  on the hardware transfer completion interrupt. Do not fall back
+	  to polling if the interrupt is missing.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_CAPACITY_DIAG
+	bool "Test Grizzly READ CAPACITY(10) before discovery"
+	depends on SCSI_UFS_MALIBU_INQUIRY_IRQ_DIAG
+	help
+	  After a successful INQUIRY, read the last logical block address
+	  and block size of LUN 0 using the hardware transfer interrupt.
+	  Do not scan for disks or read any logical blocks.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_LBA0_DIAG
+	bool "Test one Grizzly LUN 0 block read before discovery"
+	depends on SCSI_UFS_MALIBU_CAPACITY_DIAG
+	help
+	  If READ CAPACITY reports 4096-byte blocks, read exactly one
+	  block at LBA 0 of LUN 0. Log DMA and MBR signature checks without
+	  exposing the block contents or scanning for partitions.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_GPT_HEADER_DIAG
+	bool "Test the Grizzly primary GPT header before discovery"
+	depends on SCSI_UFS_MALIBU_LBA0_DIAG
+	select CRC32
+	help
+	  After the single LBA 0 read, read LBA 1 on LUN 0 and verify
+	  the primary GPT header CRC. Report the result without logging
+	  the header contents. Do not scan or read the entry array.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_GPT_ENTRIES_DIAG
+	bool "Test the Grizzly primary GPT entry array before discovery"
+	depends on SCSI_UFS_MALIBU_GPT_HEADER_DIAG
+	help
+	  After validating the primary header, read at most four blocks
+	  from LBA 2 and check the GPT entry-array CRC. Do not parse or log
+	  partition entries or scan for disks.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG
+	bool "Test Grizzly SCSI host registration before discovery"
+	depends on SCSI_UFS_MALIBU_GPT_ENTRIES_DIAG
+	help
+	  After the guarded GPT reads finish, register the SCSI host in
+	  legacy mode with command dispatch blocked. Verify it has no
+	  discovered devices, then remove it before HCI cleanup.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_REPORT_LUNS_DIAG
+	bool "Test Grizzly REPORT LUNS without scanning"
+	depends on SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG
+	help
+	  After the guarded reads, request the ordinary LUN list from
+	  the REPORT LUNS well-known LUN. Validate and log LUN numbers
+	  without attaching disks or issuing a command to another LUN.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_SINGLE_LUN_DIAG
+	bool "Probe one Grizzly SCSI child without binding a disk driver"
+	depends on SCSI_UFS_MALIBU_REPORT_LUNS_DIAG
+	depends on CHR_DEV_SG = n && BLK_DEV_BSG = n
+	help
+	  Probe only channel 0, target 0, LUN 0 with one standard INQUIRY.
+	  Reject every other SCSI request and omit normal LU configuration.
+	  Briefly register the child with upper-level driver matching off.
+	  Remove the child and host before link and controller cleanup.
+	  Leave disabled outside Grizzly diagnostic builds.
+
+config SCSI_UFS_MALIBU_RO_DISK_DIAG
+	bool "Publish a temporary read-only Grizzly disk"
+	depends on SCSI_UFS_MALIBU_SINGLE_LUN_DIAG && BLK_DEV_SD = y
+	depends on SCSI_UFS_BSG = n && RPMB = n
+	help
+	  Attach sd to the one qualified LUN using the live geometry.
+	  Set read-only and disable partition discovery before publication.
+	  Keep the block device visible briefly for a RAM sysfs check.
+	  Reject all SCSI requests after the original discovery INQUIRY.
+	  Remove the disk and host before link and controller cleanup.
+
+config SCSI_UFS_MALIBU_RO_DISK_READ_DIAG
+	bool "Compare one Grizzly GPT block through the read-only disk"
+	depends on SCSI_UFS_MALIBU_RO_DISK_DIAG
+	help
+	  Submit one ordinary block-layer read for LUN 0, LBA 1.
+	  Compare its 4 KiB payload with the validated direct GPT read.
+	  Reject all other disk requests, keep partition scans disabled
+	  and remove the disk and host before link and controller cleanup.
+
+config SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	bool "Discover Grizzly GPT partitions on the read-only disk"
+	depends on SCSI_UFS_MALIBU_RO_DISK_DIAG && !SCSI_UFS_MALIBU_RO_DISK_READ_DIAG
+	depends on EFI_PARTITION && !MSDOS_PARTITION && BLK_DEV_MD != y
+	help
+	  Allow the standard GPT parser to read only validated metadata
+	  ranges on LUN 0. Keep writes and partition data I/O blocked.
+	  Suppress further scans after the initial discovery.
+	  Remove all discovered devices before the timed return.
+
+config SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	bool "Compare one block from the Grizzly boot_b partition"
+	depends on SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	help
+	  Select the non-NV boot_b partition using the validated GPT.
+	  Compare a single 4 KiB partition read with direct UFS I/O.
+	  Require all devices to remain read-only and reject every
+	  other request. Remove the disk without mounting storage.
+
+config SCSI_UFS_MALIBU_BLOCK_READ_DIAG
+	def_bool SCSI_UFS_MALIBU_RO_DISK_READ_DIAG || SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+
 config SCSI_UFS_CDNS_PLATFORM
 	tristate "Cadence UFS Controller platform driver"
 	depends on SCSI_UFSHCD_PLATFORM

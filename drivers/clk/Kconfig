@@ -106,6 +106,56 @@ config COMMON_CLK_HI655X
 	  multi-function device has one fixed-rate oscillator, clocked
 	  at 32KHz.
 
+config COMMON_CLK_GOOGLE_MALIBU_CPM
+	bool "Google Malibu CPM I/O resource controller"
+	depends on ARM64 && OF && MAILBOX && RESET_CONTROLLER && PM
+	select PM_GENERIC_DOMAINS
+	select REGULATOR
+	help
+	  Support firmware-managed gates, resets and power domains for
+	  the Google Malibu external USB controller and its I2C3 bus.
+	  The driver uses paired MBA queues to exchange messages with
+	  CPM firmware.
+
+config COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_VOTE_DIAG
+	bool "Grizzly UFS initial power vote diagnostic"
+	depends on COMMON_CLK_GOOGLE_MALIBU_CPM
+	help
+	  On Grizzly, sample UFS power status while the provider checks
+	  and, if needed, raises the initial HSIO-S, UFS prep and UFS
+	  core votes. Hold the acknowledged domains on until reboot.
+	  With the UFS host built, only the guarded prep-release diagnostic
+	  may use these initial votes.
+	  Leave disabled in normal kernels.
+
+config COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_IDLE_DIAG
+	bool "Grizzly UFS idle prep transition diagnostic"
+	depends on COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_VOTE_DIAG
+	help
+	  Hold HSIO-S and let genpd release an acquired UFS prep vote.
+	  Resume prep and request core ON only after guarded measurements
+	  show PSM1 moving from 3 to 2.
+	  Leave disabled in normal kernels.
+
+config COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_GENPD_TRACE
+	bool "Trace Grizzly UFS genpd idle decisions"
+	depends on COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_IDLE_DIAG && PM_GENERIC_DOMAINS_OF
+	help
+	  Log the idle sweep, boot-on latch, provider sync and power-off
+	  decisions for Malibu UFS prep and core. Leave the domain policy
+	  and hardware requests unchanged.
+	  Leave disabled except when collecting diagnostic boot logs.
+
+config COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_PREP_RELEASE
+	bool "Allow Grizzly diagnostic prep idle release before provider sync"
+	depends on COMMON_CLK_GOOGLE_MALIBU_CPM_UFS_GENPD_TRACE
+	help
+	  Skip the genpd boot-on latch for the Grizzly UFS prep domain
+	  only after the idle diagnostic acquires its initial prep vote.
+	  The diagnostic still checks vote ownership, core vote and
+	  guarded power states before requesting a release or resume.
+	  Leave disabled except for attended Grizzly diagnostics.
+
 config COMMON_CLK_SCMI
 	tristate "Clock driver controlled via SCMI interface"
 	depends on ARM_SCMI_PROTOCOL || COMPILE_TEST

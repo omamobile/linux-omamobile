@@ -21,6 +21,14 @@ allOf:
       properties:
         reg:
           maxItems: 1
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: google,malibu-i2c
+    then:
+      required:
+        - power-domains
 
 properties:
   compatible:

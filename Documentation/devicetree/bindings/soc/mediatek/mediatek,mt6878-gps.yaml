@@ -52,6 +52,8 @@ properties:
     description:
       Physical base of the GPS EMI region. The stock bootloader allocates it
       inside the connsys mblock and patches this 64-bit property before boot.
+      When absent or zero the driver binds but skips the hardware bring-up.
+      Must be a 64KB-aligned address below 36 bits.
 
   emi-size:
     $ref: /schemas/types.yaml#/definitions/uint32

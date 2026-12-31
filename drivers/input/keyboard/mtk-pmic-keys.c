@@ -249,11 +249,13 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 
 	info->keys = keys;
 
-	ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
-				 info->regs->intsel_mask,
-				 info->regs->intsel_mask);
-	if (ret < 0)
-		return ret;
+	if (info->regs->intsel_mask) {
+		ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
+					 info->regs->intsel_mask,
+					 info->regs->intsel_mask);
+		if (ret < 0)
+			return ret;
+	}
 
 	ret = devm_request_threaded_irq(keys->dev, info->irq, NULL,
 					mtk_pmic_keys_irq_handler_thread,
@@ -433,7 +435,8 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		return error;
 	}
 
-	mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
+	if (mtk_pmic_regs->rst_lprst_mask)
+		mtk_pmic_keys_lp_reset_setup(keys, mtk_pmic_regs);
 
 	platform_set_drvdata(pdev, keys);
 

@@ -607,7 +607,7 @@ static void bgf_power_off(struct btmtk_connsys *bt)
 }
 
 /* (Re)initialize the BEIF ring header the firmware expects, verify EMI write. */
-static int beif_reset(struct btmtk_connsys *bt)
+static int __beif_reset(struct btmtk_connsys *bt)
 {
 	u32 key, g0;
 	size_t bufsz;
@@ -652,6 +652,17 @@ static int beif_reset(struct btmtk_connsys *bt)
 	return 0;
 }
 
+static int beif_reset(struct btmtk_connsys *bt)
+{
+	int ret;
+
+	mutex_lock(&bt->tx_lock);
+	ret = __beif_reset(bt);
+	mutex_unlock(&bt->tx_lock);
+
+	return ret;
+}
+
 /* Ring the TX doorbell so the firmware consumes the H2C ring. */
 static void beif_notify_fw(struct btmtk_connsys *bt)
 {
@@ -672,9 +683,22 @@ static int beif_send(struct btmtk_connsys *bt, u8 type, const u8 *data, u32 len)
 
 	mutex_lock(&bt->tx_lock);
 
+	if (!sz || len >= sz) {
+		mutex_unlock(&bt->tx_lock);
+		return -EINVAL;
+	}
+
 	for (retry = 0; retry < 100; retry++) {
 		push = readl(bt->beif + BEIF_HOST_CTRL_OFF + BEIF_CTRL_TX_PUSH);
 		pop = readl(bt->beif + BEIF_FW_CTRL_OFF + BEIF_CTRL_RX_POP);
+		if (push >= sz || pop >= sz) {
+			dev_err_ratelimited(bt->dev,
+					    "invalid BEIF H2C index (push %u pop %u, size %u)\n",
+					    push, pop, sz);
+			__beif_reset(bt);
+			mutex_unlock(&bt->tx_lock);
+			return -EIO;
+		}
 		space = push >= pop ? sz - (push - pop) - 1 : pop - push - 1;
 		if (space >= total)
 			break;
@@ -811,11 +835,28 @@ static void beif_rx_drain(struct btmtk_connsys *bt)
 	void __iomem *buf = bt->beif + bt->c2h_off;
 	int loops;
 
+	if (!sz)
+		return;
+
 	for (loops = 0; loops < 16; loops++) {
 		u32 pop = readl(bt->beif + BEIF_HOST_CTRL_OFF + BEIF_CTRL_RX_POP);
 		u32 push = readl(bt->beif + BEIF_FW_CTRL_OFF + BEIF_CTRL_TX_PUSH);
 		u32 n;
 
+		if (pop >= sz || push >= sz) {
+			dev_err_ratelimited(bt->dev,
+					    "invalid BEIF C2H index (pop %u push %u, size %u)\n",
+					    pop, push, sz);
+			kfree_skb(bt->rx_skb);
+			bt->rx_skb = NULL;
+			bt->rx_hdr = 0;
+			bt->rx_want = 0;
+			bt->rx_drop = 0;
+			if (beif_reset(bt))
+				dev_err_ratelimited(bt->dev,
+						    "failed to reset the BEIF ring\n");
+			return;
+		}
 		if (push == pop)
 			return;
 		if (push > pop)

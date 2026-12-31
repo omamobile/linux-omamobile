@@ -16,9 +16,11 @@
 #include <linux/arm-smccc.h>
 #include <linux/atomic.h>
 #include <linux/completion.h>
+#include <linux/device.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
+#include <linux/refcount.h>
 #include <linux/rpmsg.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
@@ -215,11 +217,14 @@ struct mtk_apu_fw_info {
 
 struct mtk_apu_mem_alloc {
 	struct list_head node;
+	struct device *dev;
 	u32 handle;
 	u64 size;
 	u64 dma_addr;
 	u64 mmap_offset;
 	void *cpu_addr;
+	refcount_t refs;
+	atomic_t mmap_count;
 };
 
 #define APU_MEM_HANDLE_MAX 64
@@ -470,8 +475,9 @@ int mtk_apu_mem_alloc(struct mtk_apu_dev *apu, u64 size, u64 alignment,
 		      struct mtk_apu_mem_alloc **out);
 int mtk_apu_mem_free(struct mtk_apu_dev *apu, u32 handle);
 void mtk_apu_mem_free_all(struct mtk_apu_dev *apu);
-struct mtk_apu_mem_alloc *mtk_apu_mem_lookup(struct mtk_apu_dev *apu,
-					     u32 handle);
+struct mtk_apu_mem_alloc *mtk_apu_mem_get(struct mtk_apu_dev *apu,
+					  u32 handle);
+void mtk_apu_mem_put(struct mtk_apu_mem_alloc *alloc);
 
 /* MDLA helper called from the APU core. */
 int mtk_mdla_get_info(u32 *version, u32 *core_num, bool *rpmsg_ready);

@@ -795,27 +795,61 @@ static int mtk_apu_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static void mtk_apu_vma_open(struct vm_area_struct *vma)
+{
+	struct mtk_apu_mem_alloc *alloc = vma->vm_private_data;
+
+	refcount_inc(&alloc->refs);
+	atomic_inc(&alloc->mmap_count);
+}
+
+static void mtk_apu_vma_close(struct vm_area_struct *vma)
+{
+	struct mtk_apu_mem_alloc *alloc = vma->vm_private_data;
+
+	atomic_dec(&alloc->mmap_count);
+	mtk_apu_mem_put(alloc);
+}
+
+static const struct vm_operations_struct mtk_apu_vm_ops = {
+	.open = mtk_apu_vma_open,
+	.close = mtk_apu_vma_close,
+};
+
 static int mtk_apu_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct mtk_apu_dev *apu = file->private_data;
 	struct mtk_apu_mem_alloc *alloc;
+	size_t len = vma->vm_end - vma->vm_start;
 	u32 handle;
+	int ret;
 
 	if (!apu)
 		return -ENODEV;
 	if (vma->vm_pgoff > U32_MAX)
 		return -EINVAL;
 	handle = (u32)vma->vm_pgoff;
-	alloc = mtk_apu_mem_lookup(apu, handle);
+	alloc = mtk_apu_mem_get(apu, handle);
 	if (!alloc)
 		return -EINVAL;
-	if (vma->vm_end - vma->vm_start > alloc->size)
+	if (len > alloc->size) {
+		mtk_apu_mem_put(alloc);
 		return -EINVAL;
+	}
 
 	vma->vm_pgoff = 0;
-	return dma_mmap_coherent(apu->dev, vma, alloc->cpu_addr,
-				 alloc->dma_addr,
-				 vma->vm_end - vma->vm_start);
+	ret = dma_mmap_coherent(alloc->dev, vma, alloc->cpu_addr,
+				alloc->dma_addr, len);
+	if (ret) {
+		mtk_apu_mem_put(alloc);
+		return ret;
+	}
+
+	vma->vm_private_data = alloc;
+	vma->vm_ops = &mtk_apu_vm_ops;
+	vma->vm_ops->open(vma);
+	mtk_apu_mem_put(alloc);
+	return 0;
 }
 
 static const struct file_operations mtk_apu_fops = {

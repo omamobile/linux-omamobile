@@ -354,8 +354,9 @@
 &oulu_mt6369_vfp { status = "okay"; };
 
 /*
- * Bring-up enable for the APU/RV33 stack; MDLA stays disabled and keeps
- * its iommus property. Not runtime-validated end to end on oulu yet.
+ * Bring-up enable for the APU/RV33 stack; MDLA remains disabled by board
+ * policy and keeps its iommus property. Not runtime-validated end to end
+ * on oulu yet.
  */
 &apu_top { status = "okay"; };
 &apu_iommu { status = "okay"; };

@@ -15,8 +15,8 @@
  * (snd-soc-mt6878-afe.ko): the ADDA constants come from the register writes
  * in mtk_dai_adda_hw_params()/mtk_adda_mtkaif_cfg_event(); the memif and
  * interrupt constants come from the static memif_data[]/irq_data[] tables.
- * This header currently covers the downlink (playback) path only; the
- * capture, I2S and connection-matrix groups are added as they are brought up.
+ * The memif, interrupt, ADDA, ETDM and connection-matrix groups used by the
+ * playback, capture, hostless speech and I2S speaker paths are defined here.
  */
 
 #ifndef _MT6878_REG_H_
@@ -70,6 +70,12 @@
 #define AFE_IRQ_CNT_MASK		0x00ffffff
 #define AFE_IRQ_FS_SHIFT		4
 #define AFE_IRQ_FS_MASK			0x1f
+/* CFG1 (CNT register) bits [31:30] clear the pending IRQ / miss flag. */
+#define AFE_IRQ_CLR_CFG_SFT		31
+#define AFE_IRQ_CLR_CFG_MASK		0x1
+#define AFE_IRQ_MISS_FLAG_CLR_CFG_SFT	30
+#define AFE_IRQ_MISS_FLAG_CLR_CFG_MASK	0x1
+#define AFE_IRQ_CLR_BITS_MASK		GENMASK(31, 30)
 
 /* ---- DRAM downlink memory interfaces (memif) ---- */
 /*
@@ -255,9 +261,10 @@
 
 /* ---- ETDM_IN4 / ETDM_OUT4 (I2S4 bus to the speaker smart-amps) ---- */
 /*
- * The I2S4 speaker bus uses the ETDM pair I2SIN4/I2SOUT4: I2SIN4 is the
- * clock master (the I2SIN4_BCK/I2SIN4_LRCK pads drive the bus) and I2SOUT4
- * sends the playback data in cowork with it. Offsets and the CON0/CON1/CON2/
+ * The I2S4 speaker bus uses the ETDM pair I2SIN4/I2SOUT4: ETDM_OUT4 is the
+ * clock master (the I2SIN4_BCK/I2SIN4_LRCK pads drive the bus) and ETDM_IN4
+ * runs in sync slave mode, receiving the amplifier data in cowork with
+ * ETDM_OUT4, which sends the playback data. Offsets and the CON0/CON1/CON2/
  * CON4 field layout follow the MT8196-generation sibling and the stock
  * snd-soc-mt6878-afe.ko (mt6878_debug_read_reg logs ETDM_OUT4_CON0..CON8/MON).
  */
@@ -368,9 +375,10 @@
 #define ETDM_IN4_SLAVE_SEL_MASK		0xf
 #define ETDM_4_7_COWORK_CON0		0x1690
 /*
- * The stock MT6878 driver selects I2SIN4 as master by programming I2SIN4's
- * SLAVE_SEL field with ETDM_SLAVE_SEL_ETDMOUT4_MASTER (8) and I2SOUT4's
- * SLAVE_SEL field with ETDM_SLAVE_SEL_ETDMIN4_MASTER (0).
+ * Stock MT6878 programs the cowork pair for ETDM_OUT4 as the clock master:
+ * I2SIN4's SLAVE_SEL field is set to ETDM_SLAVE_SEL_ETDMOUT4_MASTER (8) so
+ * IN4 syncs to OUT4, and I2SOUT4's SLAVE_SEL field is set to
+ * ETDM_SLAVE_SEL_ETDMIN4_MASTER (0).
  */
 #define ETDM_SLAVE_SEL_ETDMIN4_MASTER	0
 #define ETDM_SLAVE_SEL_ETDMOUT4_MASTER	8

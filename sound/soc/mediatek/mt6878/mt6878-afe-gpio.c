@@ -90,11 +90,11 @@ int mt6878_afe_gpio_init(struct mtk_base_afe *afe)
 							     aud_gpios[i].name);
 		if (IS_ERR(aud_gpios[i].gpioctrl)) {
 			ret = PTR_ERR(aud_gpios[i].gpioctrl);
-			dev_dbg(dev, "%s(), pinctrl_lookup_state %s fail, ret %d\n",
-				__func__, aud_gpios[i].name, ret);
-		} else {
-			aud_gpios[i].gpio_prepare = true;
+			return dev_err_probe(dev, ret,
+					     "failed to lookup pinctrl state %s\n",
+					     aud_gpios[i].name);
 		}
+		aud_gpios[i].gpio_prepare = true;
 	}
 
 	/*
@@ -102,11 +102,17 @@ int mt6878_afe_gpio_init(struct mtk_base_afe *afe)
 	 * so park it on the audio function once and only toggle the data
 	 * lines at stream time.
 	 */
-	mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_CLK_MOSI_ON);
+	ret = mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_CLK_MOSI_ON);
+	if (ret)
+		return ret;
 
 	/* gpio status init */
-	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
-	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+	ret = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
+	if (ret)
+		return ret;
+	ret = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -121,12 +127,21 @@ static int mt6878_afe_gpio_adda_dl(struct mtk_base_afe *afe, bool enable)
 
 static int mt6878_afe_gpio_adda_ul(struct mtk_base_afe *afe, bool enable)
 {
+	int ret;
+
 	if (enable) {
-		mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO0_ON);
-		return mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO1_ON);
+		ret = mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO0_ON);
+		if (ret)
+			return ret;
+		ret = mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO1_ON);
+		if (ret)
+			mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO0_OFF);
+		return ret;
 	}
 
-	mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO0_OFF);
+	ret = mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO0_OFF);
+	if (ret)
+		return ret;
 	return mt6878_afe_gpio_select(afe, MT6878_AFE_GPIO_DAT_MISO1_OFF);
 }
 
@@ -148,22 +163,27 @@ static int mt6878_afe_gpio_i2s_out4(struct mtk_base_afe *afe, bool enable)
 int mt6878_afe_gpio_request(struct mtk_base_afe *afe, bool enable,
 			    int dai, int uplink)
 {
+	int ret;
+
 	guard(mutex)(&gpio_request_mutex);
 	switch (dai) {
 	case MT6878_DAI_ADDA:
 		if (uplink)
-			mt6878_afe_gpio_adda_ul(afe, enable);
+			ret = mt6878_afe_gpio_adda_ul(afe, enable);
 		else
-			mt6878_afe_gpio_adda_dl(afe, enable);
+			ret = mt6878_afe_gpio_adda_dl(afe, enable);
 		break;
 	case MT6878_DAI_I2S_OUT4:
-		mt6878_afe_gpio_i2s_out4(afe, enable);
+		ret = mt6878_afe_gpio_i2s_out4(afe, enable);
 		break;
 	default:
 		dev_warn(afe->dev, "%s(), invalid dai %d\n", __func__, dai);
 		return -EINVAL;
 	}
 
-	return 0;
+	if (ret)
+		dev_err(afe->dev, "%s(), failed to set dai %d uplink %d gpio (%d)\n",
+			__func__, dai, uplink, ret);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6878_afe_gpio_request);

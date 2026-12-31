@@ -37,6 +37,9 @@
 #include "../common/mtk-afe-fe-dai.h"
 #include "../common/mtk-afe-platform-driver.h"
 
+/* Only the MT6878_IRQ_NUM implemented MCU interrupt sources are enabled. */
+#define MT6878_AFE_IRQ_MASK	GENMASK(MT6878_IRQ_NUM - 1, 0)
+
 static const struct snd_pcm_hardware mt6878_afe_hardware = {
 	.info = (SNDRV_PCM_INFO_MMAP |
 		 SNDRV_PCM_INFO_NO_PERIOD_WAKEUP |
@@ -133,10 +136,30 @@ static int mt6878_get_memif_pbuf_size(struct snd_pcm_substream *substream)
 	return 0;
 }
 
+static void mt6878_afe_clear_irq(struct mtk_base_afe *afe, int irq_idx);
+
+static void mt6878_afe_memif_shutdown(struct snd_pcm_substream *substream,
+				      struct snd_soc_dai *dai)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->id;
+	struct mtk_base_afe_memif *memif;
+
+	if (!IS_ERR_OR_NULL(afe->regmap) && id >= 0 && id < afe->memif_size) {
+		memif = &afe->memif[id];
+		if (memif->irq_usage >= 0 &&
+		    memif->irq_usage < afe->irqs_size)
+			mt6878_afe_clear_irq(afe, memif->irq_usage);
+	}
+
+	mtk_afe_fe_shutdown(substream, dai);
+}
+
 /* FE (frontend) DAIs: the generic AFE memif operations. */
 static const struct snd_soc_dai_ops mt6878_memif_dai_ops = {
 	.startup	= mtk_afe_fe_startup,
-	.shutdown	= mtk_afe_fe_shutdown,
+	.shutdown	= mt6878_afe_memif_shutdown,
 	.hw_params	= mtk_afe_fe_hw_params,
 	.hw_free	= mtk_afe_fe_hw_free,
 	.prepare	= mtk_afe_fe_prepare,
@@ -302,7 +325,7 @@ static const struct mtk_base_memif_data memif_data[MT6878_MEMIF_NUM] = {
 		.irq_en_reg = AFE_IRQ_MCU_CON(_n), \
 		.irq_en_shift = 0, \
 		.irq_clr_reg = AFE_IRQ_MCU_CNT(_n), \
-		.irq_clr_shift = 0, \
+		.irq_clr_shift = AFE_IRQ_CLR_CFG_SFT, \
 	}
 
 static const struct mtk_base_irq_data irq_data[MT6878_IRQ_NUM] = {
@@ -337,8 +360,8 @@ static bool mt6878_afe_volatile_reg(struct device *dev, unsigned int reg)
 	if (reg <= AUDIO_TOP_CON4)
 		return true;
 
-	/* interrupt status and the per-IRQ counter/clear registers */
-	if (reg == AFE_IRQ_MCU_STATUS)
+	/* interrupt enable, status and the per-IRQ counter/clear registers */
+	if (reg == AFE_IRQ_MCU_EN || reg == AFE_IRQ_MCU_STATUS)
 		return true;
 	if (reg >= AFE_IRQ_MCU_CNT(0) && reg <= AFE_IRQ_MCU_CNT(MT6878_IRQ_NUM - 1) &&
 	    !((reg - AFE_IRQ_MCU_CNT(0)) % 8))
@@ -378,11 +401,31 @@ static const struct regmap_config mt6878_afe_regmap_config = {
 	.cache_type = REGCACHE_MAPLE,
 };
 
+/*
+ * Clear a pending MCU interrupt by toggling the CLR_CFG / MISS_FLAG_CLR_CFG
+ * bits [31:30] of its CFG1 (CNT) register, matching the hardware edge-clear.
+ * Writing the status register does not clear the interrupt.
+ */
+static void mt6878_afe_clear_irq(struct mtk_base_afe *afe, int irq_idx)
+{
+	unsigned int con;
+	int reg;
+
+	reg = irq_data[irq_idx].irq_clr_reg;
+	if (regmap_read(afe->regmap, reg, &con))
+		return;
+	regmap_update_bits(afe->regmap, reg, AFE_IRQ_CLR_BITS_MASK,
+			   con ^ AFE_IRQ_CLR_BITS_MASK);
+}
+
 static irqreturn_t mt6878_afe_irq_handler(int irq_id, void *dev)
 {
 	struct mtk_base_afe *afe = dev;
-	unsigned int status, mcu_en, con;
+	unsigned int status, mcu_en;
 	int i, ret;
+
+	if (IS_ERR_OR_NULL(afe->regmap))
+		return IRQ_NONE;
 
 	ret = regmap_read(afe->regmap, AFE_IRQ_MCU_EN, &mcu_en);
 	if (ret)
@@ -392,7 +435,7 @@ static irqreturn_t mt6878_afe_irq_handler(int irq_id, void *dev)
 		return IRQ_NONE;
 
 	/* Only the low MT6878_IRQ_NUM sources are wired; mask off the rest. */
-	status &= mcu_en & GENMASK(MT6878_IRQ_NUM - 1, 0);
+	status &= mcu_en & MT6878_AFE_IRQ_MASK;
 	if (!status)
 		return IRQ_NONE;
 
@@ -408,21 +451,9 @@ static irqreturn_t mt6878_afe_irq_handler(int irq_id, void *dev)
 			snd_pcm_period_elapsed(memif->substream);
 	}
 
-	/*
-	 * Acknowledge each asserted source by toggling the clear-config bits
-	 * [31:30] (CLR_CFG | MISS_FLAG_CLR_CFG) of its AFE_IRQ_MCU_CNT (CFG1)
-	 * register, the hardware's edge-clear. Writing the status register does
-	 * not clear the interrupt, and the clear bits live in CFG1, not CFG0
-	 * (CON); without this the line stays asserted and the kernel disables it
-	 * as a runaway IRQ.
-	 */
 	for (i = 0; i < MT6878_IRQ_NUM; i++) {
-		if (!(status & BIT(i)))
-			continue;
-		if (regmap_read(afe->regmap, AFE_IRQ_MCU_CNT(i), &con))
-			continue;
-		regmap_update_bits(afe->regmap, AFE_IRQ_MCU_CNT(i),
-				   GENMASK(31, 30), con ^ GENMASK(31, 30));
+		if (status & BIT(i))
+			mt6878_afe_clear_irq(afe, i);
 	}
 
 	return IRQ_HANDLED;
@@ -436,13 +467,18 @@ static void mt6878_afe_iounmap(void *base)
 static int mt6878_afe_runtime_suspend(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	int i;
 
-	if (!afe->regmap)
+	if (IS_ERR_OR_NULL(afe->regmap))
 		goto disable;
 
 	/* stop the audio engine */
 	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
 			   AUDIO_ENGEN_CON0_ENGEN_ON, 0);
+
+	/* make sure all pending IRQ latches are cleared before powering off */
+	for (i = 0; i < afe->irqs_size; i++)
+		mt6878_afe_clear_irq(afe, i);
 
 	/* the power domain may go down: keep further accesses in the cache */
 	regcache_cache_only(afe->regmap, true);
@@ -472,7 +508,7 @@ static int mt6878_afe_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	if (!afe->regmap)
+	if (IS_ERR_OR_NULL(afe->regmap))
 		return 0;
 
 	regcache_cache_only(afe->regmap, false);
@@ -490,6 +526,13 @@ static int mt6878_afe_runtime_resume(struct device *dev)
 	ret = regcache_sync(afe->regmap);
 	if (ret)
 		dev_err(dev, "failed to restore registers: %d\n", ret);
+
+	/*
+	 * AFE_IRQ_MCU_EN is volatile and lives in the AUDIO power domain, so it
+	 * is not restored by the cache sync and must be re-enabled on resume.
+	 * Enable only the sources the driver handles and clears.
+	 */
+	regmap_write(afe->regmap, AFE_IRQ_MCU_EN, MT6878_AFE_IRQ_MASK);
 
 	/* start the audio engine */
 	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
@@ -582,6 +625,7 @@ static int mt6878_afe_pcm_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	afe_priv = afe->platform_priv;
 	afe->dev = dev;
+	mutex_init(&afe_priv->mtkaif_lock);
 
 	ret = mt6878_init_clock(afe);
 	if (ret)
@@ -612,16 +656,6 @@ static int mt6878_afe_pcm_dev_probe(struct platform_device *pdev)
 
 	for (i = 0; i < afe->irqs_size; i++)
 		afe->irqs[i].irq_data = &irq_data[i];
-
-	irq_id = platform_get_irq(pdev, 0);
-	if (irq_id < 0)
-		return irq_id;
-
-	ret = devm_request_irq(dev, irq_id, mt6878_afe_irq_handler,
-			       IRQF_TRIGGER_NONE, "Afe_ISR_Handle", afe);
-	if (ret)
-		return dev_err_probe(dev, ret,
-				     "could not request_irq for Afe_ISR_Handle\n");
 
 	/* init sub_dais */
 	INIT_LIST_HEAD(&afe->sub_dais);
@@ -697,14 +731,49 @@ static int mt6878_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->regmap = devm_regmap_init_mmio(dev, afe->base_addr,
 					    &mt6878_afe_regmap_config);
 	if (IS_ERR(afe->regmap)) {
+		ret = PTR_ERR(afe->regmap);
+		/*
+		 * Do not leave an ERR_PTR in afe->regmap for the runtime-PM
+		 * suspend path invoked by pm_runtime_put_sync().
+		 */
+		afe->regmap = NULL;
 		pm_runtime_put_sync(dev);
-		return dev_err_probe(dev, PTR_ERR(afe->regmap),
+		return dev_err_probe(dev, ret,
 				     "could not create the regmap\n");
 	}
 
 	/* the engine was started by the resume above without a regmap */
 	regmap_update_bits(afe->regmap, AUDIO_ENGEN_CON0,
 			   AUDIO_ENGEN_CON0_ENGEN_ON, AUDIO_ENGEN_CON0_ENGEN_ON);
+
+	/*
+	 * Enable only the MCU interrupt sources that have handlers and are
+	 * acknowledged on clear, then clear any stale latches before requesting
+	 * the level-triggered IRQ: the handler needs both the regmap and a known
+	 * enable value, and the line may already be asserted from a
+	 * bootloader-left AFE state. Unimplemented sources stay disabled.
+	 */
+	ret = regmap_write(afe->regmap, AFE_IRQ_MCU_EN, MT6878_AFE_IRQ_MASK);
+	if (ret) {
+		pm_runtime_put_sync(dev);
+		return dev_err_probe(dev, ret, "could not enable AFE IRQs\n");
+	}
+	for (i = 0; i < afe->irqs_size; i++)
+		mt6878_afe_clear_irq(afe, i);
+
+	irq_id = platform_get_irq(pdev, 0);
+	if (irq_id < 0) {
+		pm_runtime_put_sync(dev);
+		return irq_id;
+	}
+
+	ret = devm_request_irq(dev, irq_id, mt6878_afe_irq_handler,
+			       IRQF_TRIGGER_NONE, "Afe_ISR_Handle", afe);
+	if (ret) {
+		pm_runtime_put_sync(dev);
+		return dev_err_probe(dev, ret,
+				     "could not request_irq for Afe_ISR_Handle\n");
+	}
 
 	pm_runtime_put(dev);
 

@@ -69,7 +69,7 @@ struct tee_mmu {
 	size_t				nr_pmd_entries;
 	/* Contains phys @ of ptes tables */
 	union mmu_table			pmd_table;
-	struct tee_deleter		*deleter;	/* Xen map to free */
+	struct tee_deleter		*deleter;	/* map to free */
 	unsigned long			nr_pages;
 	int				pages_created;	/* Leak check */
 	int				pages_locked;	/* Leak check */
@@ -108,8 +108,7 @@ void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map);
 void tee_mmu_set_deleter(struct tee_mmu *mmu, struct tee_deleter *deleter);
 
 /*
- * Allocate MMU table and map pages into it.
- * This is for Xen Dom0 to re-create a buffer with existing pages.
+ * Allocate an MMU for an externally supplied page list.
  */
 struct tee_mmu *tee_mmu_wrap(struct tee_deleter *deleter, struct page **pages,
 			     unsigned long nr_pages,

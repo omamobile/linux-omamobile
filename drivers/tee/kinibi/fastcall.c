@@ -34,10 +34,6 @@
 #include "ffa.h"
 #endif
 
-#ifdef CONFIG_XEN
-#include <xen/xen.h>
-#endif
-
 /* Unknown SMC Function Identifier (SMC Calling Convention) */
 #define UNKNOWN_SMC -1
 
@@ -436,52 +432,6 @@ int fc_yield(u32 session_id, u32 payload, struct fc_s_yield *resp)
 	return 0;
 }
 
-#if defined(CONFIG_XEN) && !defined(MC_FFA_FASTCALL)
-static int fc_register_shm(u64 phys_addr, u32 pte_count, u64 *handle)
-{
-	int ret;
-	union fc_register_buffer fc;
-
-	memset(&fc, 0, sizeof(fc));
-	fc.in.cmd = MC_FC_REGISTER_SHM;
-	fc.in.phys_addr_low = (u32)phys_addr;
-	fc.in.phys_addr_high = (u32)(phys_addr >> 32);
-	fc.in.pte_count = pte_count;
-	ret = smc(&fc);
-	if (ret)
-		return ret;
-
-	/* SWd return status must always be zero */
-	if (fc.out.ret)
-		return -EIO;
-
-	if (handle)
-		*handle = (u64)fc.out.handle_high << 32 | fc.out.handle_low;
-
-	return 0;
-}
-
-static int fc_reclaim_shm(u64 handle)
-{
-	int ret;
-	union fc_reclaim_buffer fc;
-
-	memset(&fc, 0, sizeof(fc));
-	fc.in.cmd = MC_FC_RECLAIM_SHM;
-	fc.in.handle_low = (u32)handle;
-	fc.in.handle_high = (u32)(handle >> 32);
-	ret = smc(&fc);
-	if (ret)
-		return ret;
-
-	/* SWd return status must always be zero */
-	if (fc.out.ret)
-		return -EIO;
-
-	return 0;
-}
-#endif
-
 int fc_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag)
 {
 	int ret = 0;
@@ -489,22 +439,7 @@ int fc_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag)
 #ifdef MC_FFA_FASTCALL
 	ret = ffa_register_buffer(pages, mmu, tag);
 #else
-#ifdef CONFIG_XEN
-	/*
-	 * CONFIG_XEN can be active even if xen isn't running as EL2.
-	 * xen_domain() ensures that Xen is running as Hypervisor.
-	 * Issue the FC when Xen is present and the module isn't running as FE.
-	 */
-	if (xen_domain() && !protocol_is_fe()) {
-		phys_addr_t phys = virt_to_phys(mmu->pmd_table.addr);
-
-		ret = fc_register_shm(phys, mmu->nr_pages, &mmu->handle);
-	} else {
-		mmu->handle = virt_to_phys(mmu->pmd_table.addr);
-	}
-#else
 	mmu->handle = virt_to_phys(mmu->pmd_table.addr);
-#endif
 #endif
 
 	if (ret)
@@ -520,12 +455,6 @@ void fc_reclaim_buffer(struct tee_mmu *mmu)
 
 #ifdef MC_FFA_FASTCALL
 	ret = ffa_reclaim_buffer(mmu);
-#else
-#ifdef CONFIG_XEN
-	if (xen_domain() && !protocol_is_fe())
-		ret = fc_reclaim_shm(mmu->handle);
-
-#endif
 #endif
 
 	if (ret)

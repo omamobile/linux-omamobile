@@ -748,7 +748,7 @@ int iwp_open_session(
 	struct tee_object *obj = NULL;
 	int ret;
 
-	/* Operation is NULL when called from Xen BE */
+	/* Operation is NULL for a backend call */
 	if (operation) {
 		/* Login info */
 		op_iws->login = iwp_session->client_identity.login_type;
@@ -975,7 +975,7 @@ int iwp_invoke_command(
 	struct interworld_session *iws = slot_to_iws(iwp_session->slot);
 	int ret = 0;
 
-	/* Operation is NULL when called from Xen BE */
+	/* Operation is NULL for a backend call */
 	if (operation) {
 		/* Update IWS with operation maps */
 		iwp_iws_set_refs(iws, maps);

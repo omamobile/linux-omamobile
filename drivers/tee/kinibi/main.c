@@ -844,7 +844,6 @@ static int __init mobicore_init(void)
 		g_ctx.real_drv = 0;
 	}
 
-	/* In a Xen DomU, just register the front-end */
 	ret = protocol_early_init(mobicore_probe_not_of, mobicore_start_fe);
 	if (ret) {
 		if (ret == 1) {

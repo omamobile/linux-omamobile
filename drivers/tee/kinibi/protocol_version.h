@@ -13,8 +13,8 @@
  * GNU General Public License for more details.
  */
 
-#ifndef MC_VLX_VERSION_CONTROL_H
-#define MC_VLX_VERSION_CONTROL_H
+#ifndef MC_VERSION_CONTROL_H
+#define MC_VERSION_CONTROL_H
 
 #include <linux/types.h>
 #include "main.h"
@@ -224,4 +224,4 @@ static inline bool is_fe_interface_compatible(
 					    cmd_be_version_comp);
 }
 
-#endif /* MC_VLX_VERSION_CONTROL_H */
+#endif /* MC_VERSION_CONTROL_H */

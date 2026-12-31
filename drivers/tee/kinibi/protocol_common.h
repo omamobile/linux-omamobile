@@ -70,7 +70,7 @@ union tee_protocol_mmu_table {
 };
 
 struct tee_protocol_buffer {
-	/* Page Middle Directory, refs to tee_xen_pte_table's (full pages) */
+	/* Page Middle Directory, refs to page tables (full pages) */
 	u64			pmd_ref;
 	u64			addr;		/* Unique VM address */
 	u32			offset;

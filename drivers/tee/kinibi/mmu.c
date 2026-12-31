@@ -53,12 +53,6 @@ MODULE_IMPORT_NS("DMA_BUF");
 
 #include "platform.h"
 
-#ifdef MC_XEN_FEBE
-/* To get the MFN */
-#include <linux/pfn.h>
-#include <xen/page.h>
-#endif
-
 #include "public/mc_user.h"
 
 #include "mci/mcimcp.h"
@@ -326,7 +320,7 @@ static struct tee_mmu *tee_mmu_create_common(const struct mcp_buffer_map *b_map)
 	if (IS_ERR(mmu))
 		return mmu;
 
-	/* The Xen front-end does not use PTEs */
+	/* Virtual front-ends do not use PTEs */
 	if (protocol_fe_uses_pages_and_vas())
 		mmu->use_pages_and_vas = true;
 
@@ -639,65 +633,7 @@ struct tee_mmu *tee_mmu_wrap(struct tee_deleter *deleter, struct page **pages,
 			     unsigned long nr_pages,
 			     const struct mcp_buffer_map *b_map)
 {
-	int ret = -EINVAL;
-#ifdef MC_XEN_FEBE
-	struct tee_mmu *mmu;
-	unsigned long chunk, nr_pages_left;
-
-	/* Allocate the struct */
-	mmu = tee_mmu_create_common(b_map);
-	if (IS_ERR(mmu))
-		return mmu;
-
-	mmu->nr_pages = nr_pages;
-	nr_pages_left = mmu->nr_pages;
-	for (chunk = 0; chunk < mmu->nr_pmd_entries; chunk++) {
-		unsigned long nr_pages_in_pte = nr_pages_left;
-		u64 *pte;
-		int i;
-
-		if (nr_pages_in_pte > PTE_ENTRIES_MAX)
-			nr_pages_in_pte = PTE_ENTRIES_MAX;
-
-		nr_pages_left -= nr_pages_in_pte;
-
-		/* Allocate a page to hold ptes that describe buffer pages */
-		mmu->pte_tables[chunk].page = get_zeroed_page(GFP_KERNEL);
-		if (!mmu->pte_tables[chunk].page) {
-			ret = -ENOMEM;
-			goto err;
-		}
-		mmu->pages_created++;
-
-		/* Add page address to pmd table if needed */
-		mmu->pmd_table.entries[chunk] =
-			virt_to_phys(mmu->pte_tables[chunk].addr);
-
-		/* Convert to PTEs */
-		pte = &mmu->pte_tables[chunk].entries[0];
-
-		for (i = 0; i < nr_pages_in_pte; i++, pages++, pte++) {
-			unsigned long phys;
-			unsigned long pfn;
-
-			phys = page_to_phys(*pages);
-			phys &= PHYS_48BIT_MASK;
-			pfn = PFN_DOWN(phys);
-			*pte = __pfn_to_mfn(pfn) << PAGE_SHIFT;
-		}
-	}
-
-	mmu->deleter = deleter;
-	mmu->handle = mmu->pmd_table.page;
-	mc_dev_devel("wrapped mmu %p: len %u off %u flg %x pmd table %lx",
-		     mmu, mmu->length, mmu->offset, mmu->flags,
-		     mmu->pmd_table.page);
-	return mmu;
-
-err:
-	tee_mmu_delete(mmu);
-#endif
-	return ERR_PTR(ret);
+	return ERR_PTR(-EINVAL);
 }
 
 void tee_mmu_set_deleter(struct tee_mmu *mmu, struct tee_deleter *deleter)
@@ -737,14 +673,7 @@ void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map)
 	map->addr = mmu->handle;
 #else
 	map->type = WSM_L1;
-#ifdef MC_FEBE
-	if (mmu->use_pages_and_vas)
-		map->addr = mmu->pmd_table.page;
-	else
-		map->addr = mmu->handle;
-#else
 	map->addr = mmu->handle;
-#endif
 #endif
 
 	map->secure_va = 0;

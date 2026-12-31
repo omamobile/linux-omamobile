@@ -231,6 +231,17 @@
 &gpufreq { status = "okay"; };
 &gpu { status = "okay"; };
 
+/*
+ * Bring-up enable: connectivity power, WiFi and Bluetooth.
+ * Not runtime-validated end to end on oulu yet.
+ */
+&oulu_connsys { status = "okay"; };
+&oulu_wifi { status = "okay"; };
+&oulu_bluetooth { status = "okay"; };
+&spm {
+	power-domain@1 { status = "okay"; }; /* CONN prerequisite */
+};
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

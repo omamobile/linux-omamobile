@@ -7,6 +7,7 @@
 # CONFIG_ARM_FFA_TRANSPORT is reachable, and the unused file compiles empty.
 
 ccflags-y += -DNDEBUG
+ccflags-y += -I$(src)
 ccflags-y += -Wno-declaration-after-statement
 
 obj-$(CONFIG_KINIBI_MOBICORE) += kinibi-mobicore.o

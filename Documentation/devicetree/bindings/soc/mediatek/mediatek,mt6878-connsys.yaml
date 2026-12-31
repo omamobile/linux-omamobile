@@ -88,12 +88,6 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: Phandle to the topckgen syscon, used to route the bus clocks.
 
-  mediatek,xtal-52mhz:
-    type: boolean
-    description:
-      Present when the A-die reference crystal runs at 52 MHz instead of the
-      default 26 MHz.
-
   pinctrl-names:
     items:
       - const: default

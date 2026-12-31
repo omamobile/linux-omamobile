@@ -35,6 +35,20 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: MDLA IP version (0x68780305 for MT6878 MDLA v3.5).
 
+  boot-method:
+    $ref: /schemas/types.yaml#/definitions/string
+    enum:
+      - PreSecureBoot
+      - array
+      - bin
+      - elf
+    description:
+      Optional firmware staging method. Without this property the driver
+      keeps the LK secure_info default and does not allocate configuration
+      buffers or send BOOT/MAIN IPIs. The array, bin and elf methods load
+      mediatek/mdla_v3_5_cfg0.bin and cfg1.bin; PreSecureBoot enables zeroed
+      configuration buffers.
+
   dma-ranges: true
 
   iommus:

@@ -353,6 +353,14 @@
 &fingerprint_goodix { status = "disabled"; };
 &oulu_mt6369_vfp { status = "okay"; };
 
+/*
+ * Bring-up enable for the APU/RV33 stack; MDLA stays disabled and keeps
+ * its iommus property. Not runtime-validated end to end on oulu yet.
+ */
+&apu_top { status = "okay"; };
+&apu_iommu { status = "okay"; };
+&apusys_rv { status = "okay"; };
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

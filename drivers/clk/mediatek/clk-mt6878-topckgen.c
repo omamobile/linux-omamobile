@@ -1745,6 +1745,15 @@ static const struct mtk_composite top_aud_divs[] = {
 		"apll_SI1_m_sel"/* parent */, 0x0320/* pdn ofs */,
 		1/* pdn bit */, CLK_AUDDIV_2/* ofs */, 8/* width */,
 		8/* lsb */),
+	/*
+	 * FMI2S master-clock divider: same AUDDIV register block as the SI1/TD
+	 * dividers above and the MT8196 sibling (gate in CLK_AUDDIV_0 bit 12,
+	 * divider in CLK_AUDDIV_5[7:0]); the mux half is apll_fmi2s_m_sel.
+	 */
+	DIV_GATE(CLK_TOP_APLL12_DIV_FMI2S/* dts */, "apll12_div_fmi2s"/* ccf */,
+		 "apll_fmi2s_m_sel"/* parent */, 0x0320/* pdn ofs */,
+		 12/* pdn bit */, CLK_AUDDIV_5/* ofs */, 8/* width */,
+		 0/* lsb */),
 };
 
 static const struct mtk_clk_desc topck_desc = {

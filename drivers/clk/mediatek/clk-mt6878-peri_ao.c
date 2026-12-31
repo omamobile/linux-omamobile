@@ -102,7 +102,7 @@ static const struct mtk_gate peri_ao_clks[] = {
 			"axip_ck"/* parent */, 29),
 	/* PERAO1 */
 	GATE_PERI_AO1(CLK_PERAOP_SSUSB0_FRMCNT, "peraop_ssusb0_frmcnt",
-			"da_univ_48m_div_ck"/* parent */, 1),
+			"usb20_pll_d4"/* parent */, 1),
 	GATE_PERI_AO1(CLK_PERAOP_MSDC0, "peraop_msdc0",
 			"msdc50_0_ck"/* parent */, 7),
 	GATE_PERI_AO1(CLK_PERAOP_MSDC0_H, "peraop_msdc0_h",

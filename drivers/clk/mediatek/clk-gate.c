@@ -290,6 +290,13 @@ int mtk_clk_register_gates(struct device *dev, struct device_node *node,
 	for (i = 0; i < num; i++) {
 		const struct mtk_gate *gate = &clks[i];
 
+		if (gate->id >= clk_data->num) {
+			pr_err("%pOF: clock %s has invalid ID %u (num %u)\n",
+			       node, gate->name, gate->id, clk_data->num);
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
+
 		if (!IS_ERR_OR_NULL(clk_data->hws[gate->id])) {
 			pr_warn("%pOF: Trying to register duplicate clock ID: %d\n",
 				node, gate->id);
@@ -313,7 +320,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_gate *gate = &clks[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[gate->id]))
+		if (gate->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[gate->id]))
 			continue;
 
 		mtk_clk_unregister_gate(clk_data->hws[gate->id]);
@@ -335,7 +343,8 @@ void mtk_clk_unregister_gates(const struct mtk_gate *clks, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_gate *gate = &clks[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[gate->id]))
+		if (gate->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[gate->id]))
 			continue;
 
 		mtk_clk_unregister_gate(clk_data->hws[gate->id]);

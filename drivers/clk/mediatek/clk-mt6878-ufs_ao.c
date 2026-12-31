@@ -42,7 +42,7 @@ static const struct mtk_gate ufsao_clks[] = {
 	GATE_UFSAO(CLK_UFSAO_UNIPRO_SAP_CFG, "ufsao_unipro_sap_cfg",
 			"f26m_ck"/* parent */, 8),
 	GATE_UFSAO(CLK_UFSAO_PHY_TOP_AHB_S_BUS, "ufsao_phy_ahb_s_bus",
-			"hf_fufs_faxi_ck"/* parent */, 9),
+			"axi_ufs_ck"/* parent */, 9),
 };
 
 static const struct mtk_clk_desc ufsao_mcd = {

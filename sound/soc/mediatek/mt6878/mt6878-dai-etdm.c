@@ -113,9 +113,11 @@ static int mt6878_i2sout4_clk_enable(struct mtk_base_afe *afe,
 	}
 
 	/* ungate the ETDM_OUT4 and shared ETDM_IN4 sub-block clocks */
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON2,
-			   AUDIO_TOP_CON2_PDN_ETDM_OUT4 |
-			   AUDIO_TOP_CON2_PDN_ETDM_IN4, 0);
+	ret = mt6878_afe_etdm_clk_enable(afe);
+	if (ret) {
+		dev_err(afe->dev, "ETDM clock enable failed %d\n", ret);
+		goto err_etdm;
+	}
 
 	ret = mt6878_afe_gpio_request(afe, true, MT6878_DAI_I2S_OUT4, 0);
 	if (ret) {
@@ -126,11 +128,8 @@ static int mt6878_i2sout4_clk_enable(struct mtk_base_afe *afe,
 	return 0;
 
 err_gpio:
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON2,
-			   AUDIO_TOP_CON2_PDN_ETDM_OUT4 |
-			   AUDIO_TOP_CON2_PDN_ETDM_IN4,
-			   AUDIO_TOP_CON2_PDN_ETDM_OUT4 |
-			   AUDIO_TOP_CON2_PDN_ETDM_IN4);
+	mt6878_afe_etdm_clk_disable(afe);
+err_etdm:
 	mt6878_i2s_mclk_disable(afe);
 err_apll2:
 	mt6878_apll2_disable(afe);
@@ -144,11 +143,7 @@ static void mt6878_i2sout4_clk_disable(struct mtk_base_afe *afe)
 			   BIT(ETDM_IN_CON0_EN_SFT), 0);
 	regmap_update_bits(afe->regmap, ETDM_OUT4_CON0,
 			   BIT(ETDM_OUT_CON0_EN_SFT), 0);
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON2,
-			   AUDIO_TOP_CON2_PDN_ETDM_OUT4 |
-			   AUDIO_TOP_CON2_PDN_ETDM_IN4,
-			   AUDIO_TOP_CON2_PDN_ETDM_OUT4 |
-			   AUDIO_TOP_CON2_PDN_ETDM_IN4);
+	mt6878_afe_etdm_clk_disable(afe);
 
 	mt6878_afe_gpio_request(afe, false, MT6878_DAI_I2S_OUT4, 0);
 	mt6878_i2s_mclk_disable(afe);

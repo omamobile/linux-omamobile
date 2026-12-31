@@ -11,11 +11,13 @@
  *   - All 34 named clocks (aud_* gates, top_* muxes/dividers, *_ck_peri bus
  *     clocks) are fetched from device tree.
  *   - The apmixedsys, topckgen and infracfg syscons are looked up by phandle
- *     so the audio APLL control words can be programmed at init time.
+ *     so the APLL2 state can be verified while the topckgen audio muxes,
+ *     dividers and APLL2 rate are driven through the registered clocks.
  *   - The always-on peripheral bus clocks are enabled once; the APLL-fed muxes
  *     are parked on the 26 MHz crystal (the IPM2.0 "hopping & 26M" scheme).
- *   - runtime resume/suspend toggle the audio-interface and audio-H bus muxes
- *     and the hopping/26M clocks.
+ *   - runtime resume/suspend enable/disable the AFE sub-block gates and the
+ *     audio-interface and audio-H bus muxes through the clock framework; the
+ *     ETDM_IN4/OUT4 gates are driven through the parent audiosys provider.
  *
  * The aud_* gates are provided by the audiosys clock controller, which shares
  * the AFE register region (see the "mediatek,mt6878-audiosys" syscon in the
@@ -23,11 +25,13 @@
  * AFE to bind.
  */
 
+#include <dt-bindings/clock/mediatek,mt6878-clock.h>
 #include <linux/arm-smccc.h>
 #include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/mfd/syscon.h>
+#include <linux/of.h>
 #include <linux/regmap.h>
 
 #include "mt6878-afe-clk.h"
@@ -40,38 +44,6 @@
  */
 #define MT6878_AUDIO_SMC_ID		0xc2000517
 #define MT6878_AUDIO_SMC_OP_CLK_ON	7
-
-/* topckgen audio mux and I2S master-clock divider registers */
-#define MT6878_TOP_CLK_CFG_UPDATE1	0x0008
-#define MT6878_TOP_CLK_CFG_10		0x00b0	/* aud_engen2_sel */
-#define MT6878_TOP_CLK_CFG_11		0x00c0	/* aud_2_sel */
-#define MT6878_TOP_CLK_CFG_12		0x00d0	/* audio_h_sel */
-#define MT6878_TOP_CLK_AUDDIV_0		0x0320	/* SI1 mux/gate */
-#define MT6878_TOP_CLK_AUDDIV_2		0x0328	/* SI1 divider */
-
-/* topckgen mux field descriptions */
-#define MT6878_AUD_ENGEN2_LSB		0
-#define MT6878_AUD_ENGEN2_MASK		0x3
-#define MT6878_AUD_ENGEN2_PDN_BIT	7
-#define MT6878_AUD_ENGEN2_UPD_BIT	9
-#define MT6878_AUD_ENGEN2_APLL2_D4	2
-
-#define MT6878_AUD_2_LSB		8
-#define MT6878_AUD_2_MASK		0x1
-#define MT6878_AUD_2_PDN_BIT		15
-#define MT6878_AUD_2_UPD_BIT		14
-#define MT6878_AUD_2_APLL2		1
-
-#define MT6878_AUDIO_H_LSB		16
-#define MT6878_AUDIO_H_MASK		0x3
-#define MT6878_AUDIO_H_PDN_BIT		23
-#define MT6878_AUDIO_H_UPD_BIT		19
-#define MT6878_AUDIO_H_APLL2		3
-#define MT6878_AUDIO_H_26M		0
-
-#define MT6878_AUDDIV_SI1_PARENT_BIT	17
-#define MT6878_AUDDIV_SI1_GATE_BIT	1
-#define MT6878_AUDDIV_SI1_DIV_MASK	GENMASK(15, 8)
 
 static const char *const aud_clks[MT6878_CLK_NUM] = {
 	[MT6878_CLK_AUD_HOPPING]		= "aud_hopping_clk",
@@ -110,148 +82,100 @@ static const char *const aud_clks[MT6878_CLK_NUM] = {
 	[MT6878_CLK_AUD_INTBUS_CK_PERI]		= "aud_intbus_ck_peri",
 };
 
-/* Select a parent on a set/clear/update topckgen mux, as mtk_clk_mux does. */
-static int mt6878_top_mux_select(struct regmap *top, u32 cfg, u32 lsb,
-				 u32 mask, u32 parent, u32 upd_bit)
+static void mt6878_apll2_park_muxes(struct mtk_base_afe *afe)
 {
-	u32 now = 0;
-	int ret;
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+	struct clk *clk_26m = afe_priv->clk[MT6878_CLK_TOP_CLK26M];
 
-	ret = regmap_read(top, cfg, &now);
-	if (ret)
-		return ret;
-	if (((now >> lsb) & mask) == parent)
-		return 0;
-
-	ret = regmap_write(top, cfg + 0x8, mask << lsb);
-	if (ret)
-		return ret;
-	ret = regmap_write(top, cfg + 0x4, parent << lsb);
-	if (ret)
-		return ret;
-
-	return regmap_write(top, MT6878_TOP_CLK_CFG_UPDATE1, BIT(upd_bit));
-}
-
-static int mt6878_top_mux_on(struct regmap *top, u32 cfg, u32 lsb, u32 mask,
-			     u32 parent, u32 pdn_bit, u32 upd_bit)
-{
-	int ret;
-
-	/* the power-down bit lives in the CLR alias with its active polarity */
-	ret = regmap_write(top, cfg + 0x8, BIT(pdn_bit));
-	if (ret)
-		return ret;
-
-	return mt6878_top_mux_select(top, cfg, lsb, mask, parent, upd_bit);
-}
-
-static int mt6878_top_mux_off(struct regmap *top, u32 cfg, u32 lsb, u32 mask,
-			      u32 upd_bit, u32 pdn_bit)
-{
-	int ret;
-
-	ret = mt6878_top_mux_select(top, cfg, lsb, mask, 0, upd_bit);
-	if (ret)
-		return ret;
-
-	return regmap_write(top, cfg + 0x4, BIT(pdn_bit));
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H], clk_26m);
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2], clk_26m);
+	clk_set_parent(afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2], clk_26m);
 }
 
 /*
  * Enable APLL2 and the topckgen/AFE clock path used by the ETDM I2S speaker
- * bus. The APLL2 frequency registers are left by the boot chain; verify them
- * and the PLL enable status before switching audio_h away from 26 MHz.
+ * bus. The APLL2 frequency, topckgen mux parents and divider/gate clocks are
+ * all driven through the clock framework so this works on a clean boot with
+ * no bootloader-preprogrammed APLL2 state; the PLL change strobe and enable
+ * bit are handled by the apmixedsys clock driver.
  */
 int mt6878_apll2_enable(struct mtk_base_afe *afe)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
-	struct regmap *top = afe_priv->topckgen;
 	struct regmap *apmixed = afe_priv->apmixedsys;
-	u32 con1 = 0, pcw = 0, pll_en = 0, cfg = 0;
-	u64 hz;
+	struct clk *apll2 = afe_priv->clk[MT6878_CLK_TOP_APLL2_CK];
+	struct clk *apll2_d4 = afe_priv->clk[MT6878_CLK_TOP_APLL2_D4];
+	struct clk *mux_aud2 = afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2];
+	struct clk *mux_engen2 = afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_ENG2];
+	struct clk *mux_audioh = afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H];
+	unsigned long rate;
+	u32 con1 = 0, pcw = 0, pll_en = 0;
 	int ret;
 
 	if (afe_priv->apll2_enabled)
 		return 0;
 
-	ret = regmap_read(apmixed, MT6878_APLL2_CON1_REG, &con1);
-	if (ret)
+	ret = clk_set_rate(apll2, MT6878_APLL2_RATE_HZ);
+	if (ret) {
+		dev_err(afe->dev, "failed to set APLL2 rate: %d\n", ret);
 		return ret;
-	ret = regmap_read(apmixed, MT6878_APLL2_CON2_REG, &pcw);
-	if (ret)
-		return ret;
-
-	hz = (MT6878_XTAL_RATE_HZ * pcw) >> (24 + ((con1 >> 24) & 0x7));
-	if (!pcw ||
-	    hz < MT6878_APLL2_RATE_HZ - MT6878_APLL2_RATE_HZ / 200 ||
-	    hz > MT6878_APLL2_RATE_HZ + MT6878_APLL2_RATE_HZ / 200) {
-		dev_err(afe->dev,
-			"APLL2 not at 196.608 MHz: CON1=%#x CON2=%#x (%llu Hz)\n",
-			con1, pcw, hz);
+	}
+	rate = clk_get_rate(apll2);
+	if (rate < MT6878_APLL2_RATE_HZ - MT6878_APLL2_RATE_HZ / 200 ||
+	    rate > MT6878_APLL2_RATE_HZ + MT6878_APLL2_RATE_HZ / 200) {
+		dev_err(afe->dev, "APLL2 rate is %lu Hz, expected %llu Hz\n",
+			rate, MT6878_APLL2_RATE_HZ);
 		return -EINVAL;
 	}
 
-	ret = regmap_write(apmixed, MT6878_PLLEN_ALL_SET_REG,
-			   BIT(MT6878_APLL2_PLL_EN_BIT));
-	if (ret)
+	ret = clk_set_parent(mux_aud2, apll2);
+	if (ret) {
+		dev_err(afe->dev, "failed to select APLL2 for aud_2: %d\n", ret);
 		return ret;
-	ret = regmap_update_bits(apmixed, MT6878_AP_PLL_CON3,
-				 BIT(MT6878_APLL2_TUNER_EN_BIT),
-				 BIT(MT6878_APLL2_TUNER_EN_BIT));
-	if (ret)
-		goto err_pll;
-	/* wait for the PLL lock indication after enabling the tuner */
+	}
+	ret = clk_set_parent(mux_engen2, apll2_d4);
+	if (ret) {
+		dev_err(afe->dev, "failed to select APLL2_D4 for aud_engen2: %d\n",
+			ret);
+		goto err_park;
+	}
+	ret = clk_set_parent(mux_audioh, apll2);
+	if (ret) {
+		dev_err(afe->dev, "failed to select APLL2 for audio_h: %d\n",
+			ret);
+		goto err_park;
+	}
+
+	/*
+	 * Enable the AFE APLL2/tuner gates through the audiosys clock
+	 * controller; this also prepares and enables the topckgen mux and the
+	 * APLL2 PLL through the clock framework.
+	 */
+	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
+	if (ret) {
+		dev_err(afe->dev, "failed to enable APLL2 gate: %d\n", ret);
+		goto err_park;
+	}
+	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_AUD_APLL_TUNER2]);
+	if (ret) {
+		dev_err(afe->dev, "failed to enable APLL2 tuner gate: %d\n",
+			ret);
+		goto err_apll2_gate;
+	}
+
+	/* verify the PLL enable state programmed by the clock framework */
 	usleep_range(20, 40);
 	ret = regmap_read(apmixed, MT6878_PLLEN_ALL_REG, &pll_en);
 	if (ret)
-		goto err_pll;
+		goto err_tuner_gate;
 	if (!(pll_en & BIT(MT6878_APLL2_PLL_EN_BIT))) {
-		dev_err(afe->dev,
-			"APLL2 did not start: PLLEN_ALL=%#x CON1=%#x CON2=%#x\n",
-			pll_en, con1, pcw);
+		dev_err(afe->dev, "APLL2 did not start: PLLEN_ALL=%#x\n",
+			pll_en);
 		ret = -EIO;
-		goto err_pll;
+		goto err_tuner_gate;
 	}
 
-	/* aud_2_sel -> apll2_ck, aud_engen2_sel -> apll2_d4 */
-	ret = mt6878_top_mux_on(top, MT6878_TOP_CLK_CFG_11,
-				MT6878_AUD_2_LSB, MT6878_AUD_2_MASK,
-				MT6878_AUD_2_APLL2, MT6878_AUD_2_PDN_BIT,
-				MT6878_AUD_2_UPD_BIT);
-	if (ret)
-		goto err_pll;
-	ret = mt6878_top_mux_on(top, MT6878_TOP_CLK_CFG_10,
-				MT6878_AUD_ENGEN2_LSB,
-				MT6878_AUD_ENGEN2_MASK,
-				MT6878_AUD_ENGEN2_APLL2_D4,
-				MT6878_AUD_ENGEN2_PDN_BIT,
-				MT6878_AUD_ENGEN2_UPD_BIT);
-	if (ret)
-		goto err_aud2;
-
-	/* audio_h_sel -> apll2_ck; remember if we had to ungate it */
-	ret = regmap_read(top, MT6878_TOP_CLK_CFG_12, &cfg);
-	if (ret)
-		goto err_engen2;
-	afe_priv->apll2_audio_h_gated = !!(cfg & BIT(MT6878_AUDIO_H_PDN_BIT));
-	if (afe_priv->apll2_audio_h_gated) {
-		ret = regmap_write(top, MT6878_TOP_CLK_CFG_12 + 0x8,
-				   BIT(MT6878_AUDIO_H_PDN_BIT));
-		if (ret)
-			goto err_engen2;
-	}
-	ret = mt6878_top_mux_select(top, MT6878_TOP_CLK_CFG_12,
-				    MT6878_AUDIO_H_LSB, MT6878_AUDIO_H_MASK,
-				    MT6878_AUDIO_H_APLL2,
-				    MT6878_AUDIO_H_UPD_BIT);
-	if (ret)
-		goto err_audio_h;
-
-	/* ungate the AFE APLL2 clock and tuner, program tuner, enable APLL2 */
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON4,
-			   AUDIO_TOP_CON4_CG_APLL2_CK |
-			   AUDIO_TOP_CON4_PDN_APLL_TUNER2, 0);
+	/* program the AFE APLL2 tuner and enable the APLL2 engine */
 	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG,
 			   AFE_APLL2_TUNER_CFG_XTAL_EN_128FS_SEL_MASK <<
 			   AFE_APLL2_TUNER_CFG_XTAL_EN_128FS_SEL_SFT |
@@ -270,42 +194,27 @@ int mt6878_apll2_enable(struct mtk_base_afe *afe)
 			   AUDIO_ENGEN_CON0_APLL2_EN_ON);
 
 	afe_priv->apll2_enabled = true;
+	regmap_read(apmixed, MT6878_APLL2_CON1_REG, &con1);
+	regmap_read(apmixed, MT6878_APLL2_CON2_REG, &pcw);
 	dev_info(afe->dev,
-		 "APLL2 on: CON1=%#x CON2=%#x rate=%llu PLLEN_ALL=%#x\n",
-		 con1, pcw, hz, pll_en);
+		 "APLL2 on: CON1=%#x CON2=%#x rate=%lu PLLEN_ALL=%#x\n",
+		 con1, pcw, rate, pll_en);
 	return 0;
 
-err_audio_h:
-	mt6878_top_mux_select(top, MT6878_TOP_CLK_CFG_12,
-			      MT6878_AUDIO_H_LSB, MT6878_AUDIO_H_MASK,
-			      MT6878_AUDIO_H_26M, MT6878_AUDIO_H_UPD_BIT);
-	if (afe_priv->apll2_audio_h_gated) {
-		regmap_write(top, MT6878_TOP_CLK_CFG_12 + 0x4,
-			     BIT(MT6878_AUDIO_H_PDN_BIT));
-		afe_priv->apll2_audio_h_gated = false;
-	}
-err_engen2:
-	mt6878_top_mux_off(top, MT6878_TOP_CLK_CFG_10,
-			   MT6878_AUD_ENGEN2_LSB, MT6878_AUD_ENGEN2_MASK,
-			   MT6878_AUD_ENGEN2_UPD_BIT,
-			   MT6878_AUD_ENGEN2_PDN_BIT);
-err_aud2:
-	mt6878_top_mux_off(top, MT6878_TOP_CLK_CFG_11,
-			   MT6878_AUD_2_LSB, MT6878_AUD_2_MASK,
-			   MT6878_AUD_2_UPD_BIT, MT6878_AUD_2_PDN_BIT);
-err_pll:
-	regmap_update_bits(apmixed, MT6878_AP_PLL_CON3,
-			   BIT(MT6878_APLL2_TUNER_EN_BIT), 0);
-	regmap_write(apmixed, MT6878_PLLEN_ALL_CLR_REG,
-		     BIT(MT6878_APLL2_PLL_EN_BIT));
+err_tuner_gate:
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL_TUNER2]);
+err_apll2_gate:
+	mt6878_apll2_park_muxes(afe);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
+	return ret;
+err_park:
+	mt6878_apll2_park_muxes(afe);
 	return ret;
 }
 
 void mt6878_apll2_disable(struct mtk_base_afe *afe)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
-	struct regmap *top = afe_priv->topckgen;
-	struct regmap *apmixed = afe_priv->apmixedsys;
 
 	if (!afe_priv->apll2_enabled)
 		return;
@@ -314,46 +223,26 @@ void mt6878_apll2_disable(struct mtk_base_afe *afe)
 			   AUDIO_ENGEN_CON0_APLL2_EN_ON, 0);
 	regmap_update_bits(afe->regmap, AFE_APLL2_TUNER_CFG,
 			   AFE_APLL2_TUNER_CFG_FREQ_TUNER_EN, 0);
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON4,
-			   AUDIO_TOP_CON4_CG_APLL2_CK |
-			   AUDIO_TOP_CON4_PDN_APLL_TUNER2,
-			   AUDIO_TOP_CON4_CG_APLL2_CK |
-			   AUDIO_TOP_CON4_PDN_APLL_TUNER2);
 
-	/* park audio_h back on 26 MHz before stopping APLL2 */
-	mt6878_top_mux_select(top, MT6878_TOP_CLK_CFG_12,
-			      MT6878_AUDIO_H_LSB, MT6878_AUDIO_H_MASK,
-			      MT6878_AUDIO_H_26M, MT6878_AUDIO_H_UPD_BIT);
-	if (afe_priv->apll2_audio_h_gated) {
-		regmap_write(top, MT6878_TOP_CLK_CFG_12 + 0x4,
-			     BIT(MT6878_AUDIO_H_PDN_BIT));
-		afe_priv->apll2_audio_h_gated = false;
-	}
-	mt6878_top_mux_off(top, MT6878_TOP_CLK_CFG_10,
-			   MT6878_AUD_ENGEN2_LSB, MT6878_AUD_ENGEN2_MASK,
-			   MT6878_AUD_ENGEN2_UPD_BIT,
-			   MT6878_AUD_ENGEN2_PDN_BIT);
-	mt6878_top_mux_off(top, MT6878_TOP_CLK_CFG_11,
-			   MT6878_AUD_2_LSB, MT6878_AUD_2_MASK,
-			   MT6878_AUD_2_UPD_BIT, MT6878_AUD_2_PDN_BIT);
+	/* park the muxes on 26 MHz before stopping the APLL2 parents */
+	mt6878_apll2_park_muxes(afe);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL_TUNER2]);
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_APLL2]);
 
-	regmap_update_bits(apmixed, MT6878_AP_PLL_CON3,
-			   BIT(MT6878_APLL2_TUNER_EN_BIT), 0);
-	regmap_write(apmixed, MT6878_PLLEN_ALL_CLR_REG,
-		     BIT(MT6878_APLL2_PLL_EN_BIT));
 	afe_priv->apll2_enabled = false;
 	dev_dbg(afe->dev, "APLL2 off\n");
 }
 
 /*
- * Program the I2SIN1 master clock divider to mclk_rate from APLL2. The parent
- * mux selects the aud_2_sel path, which is switched to APLL2 above.
+ * Program the I2SIN1 master-clock divider to mclk_rate from APLL2 through
+ * the registered topckgen mux/divider clocks.
  */
 int mt6878_i2s_mclk_enable(struct mtk_base_afe *afe, unsigned int mclk_rate)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
-	struct regmap *top = afe_priv->topckgen;
-	unsigned long div;
+	struct clk *div_clk = afe_priv->clk[MT6878_CLK_TOP_APLL12_DIV_I2SIN1];
+	struct clk *mux_clk = afe_priv->clk[MT6878_CLK_TOP_I2SIN1_M_SEL];
+	unsigned long div, rate;
 	int ret;
 
 	if (!mclk_rate || MT6878_APLL2_RATE_HZ % mclk_rate)
@@ -362,34 +251,27 @@ int mt6878_i2s_mclk_enable(struct mtk_base_afe *afe, unsigned int mclk_rate)
 	if (!div || div > 256)
 		return -EINVAL;
 
-	/* keep the divider gated while selecting its parent and setting rate */
-	ret = regmap_update_bits(top, MT6878_TOP_CLK_AUDDIV_0,
-				 BIT(MT6878_AUDDIV_SI1_PARENT_BIT),
-				 BIT(MT6878_AUDDIV_SI1_PARENT_BIT));
+	ret = clk_set_parent(mux_clk, afe_priv->clk[MT6878_CLK_TOP_MUX_AUD_2]);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(top, MT6878_TOP_CLK_AUDDIV_0,
-				 BIT(MT6878_AUDDIV_SI1_GATE_BIT),
-				 BIT(MT6878_AUDDIV_SI1_GATE_BIT));
+	ret = clk_set_rate(div_clk, mclk_rate);
 	if (ret)
 		return ret;
-	ret = regmap_update_bits(top, MT6878_TOP_CLK_AUDDIV_2,
-				 MT6878_AUDDIV_SI1_DIV_MASK,
-				 (div - 1) << 8);
-	if (ret)
-		return ret;
+	rate = clk_get_rate(div_clk);
+	if (rate != mclk_rate) {
+		dev_err(afe->dev, "I2SIN1 MCK rate %lu != requested %u\n",
+			rate, mclk_rate);
+		return -EINVAL;
+	}
 
-	return regmap_update_bits(top, MT6878_TOP_CLK_AUDDIV_0,
-				  BIT(MT6878_AUDDIV_SI1_GATE_BIT), 0);
+	return clk_prepare_enable(div_clk);
 }
 
 void mt6878_i2s_mclk_disable(struct mtk_base_afe *afe)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 
-	regmap_update_bits(afe_priv->topckgen, MT6878_TOP_CLK_AUDDIV_0,
-			   BIT(MT6878_AUDDIV_SI1_GATE_BIT),
-			   BIT(MT6878_AUDDIV_SI1_GATE_BIT));
+	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_APLL12_DIV_I2SIN1]);
 }
 
 static void mt6878_set_parent(struct mtk_base_afe *afe, int clk_id,
@@ -472,19 +354,60 @@ err_audio_h:
 	return ret;
 }
 
+static const int mt6878_afe_gate_ids[] = {
+	MT6878_CLK_AUD_HOPPING,
+	MT6878_CLK_AUD_F26M,
+	MT6878_CLK_AUD_DL0_DAC,
+	MT6878_CLK_AUD_DL0_DAC_HIRES,
+	MT6878_CLK_AUD_DL0_DAC_PREDIS,
+	MT6878_CLK_AUD_UL0_ADC,
+	MT6878_CLK_AUD_UL0_ADC_HIRES,
+	MT6878_CLK_AUD_UL1_ADC,
+	MT6878_CLK_AUD_UL1_ADC_HIRES,
+};
+
+static int mt6878_afe_enable_gates(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(mt6878_afe_gate_ids); i++) {
+		int id = mt6878_afe_gate_ids[i];
+
+		ret = clk_prepare_enable(afe_priv->clk[id]);
+		if (ret) {
+			while (--i >= 0) {
+				const int gate = mt6878_afe_gate_ids[i];
+
+				clk_disable_unprepare(afe_priv->clk[gate]);
+			}
+			dev_err(afe->dev, "failed to enable AFE gate %s: %d\n",
+				aud_clks[id], ret);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void mt6878_afe_disable_gates(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+	int i;
+
+	for (i = ARRAY_SIZE(mt6878_afe_gate_ids) - 1; i >= 0; i--)
+		clk_disable_unprepare(afe_priv->clk[mt6878_afe_gate_ids[i]]);
+}
+
 int mt6878_afe_enable_clock(struct mtk_base_afe *afe)
 {
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 	struct arm_smccc_res res;
 	int ret;
 
-	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_AUD_HOPPING]);
+	ret = mt6878_afe_enable_gates(afe);
 	if (ret)
-		goto err_hopping;
-
-	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_AUD_F26M]);
-	if (ret)
-		goto err_f26m;
+		return ret;
 
 	ret = clk_prepare_enable(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_INT]);
 	if (ret)
@@ -505,10 +428,7 @@ int mt6878_afe_enable_clock(struct mtk_base_afe *afe)
 err_audio_h:
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_INT]);
 err_audio_int:
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_F26M]);
-err_f26m:
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_HOPPING]);
-err_hopping:
+	mt6878_afe_disable_gates(afe);
 	dev_info(afe->dev, "failed to enable AFE clocks %d\n", ret);
 	return ret;
 }
@@ -524,8 +444,59 @@ void mt6878_afe_disable_clock(struct mtk_base_afe *afe)
 	mt6878_set_parent(afe, MT6878_CLK_TOP_MUX_AUDIO_H, MT6878_CLK_TOP_CLK26M);
 	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_TOP_MUX_AUDIO_H]);
 
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_HOPPING]);
-	clk_disable_unprepare(afe_priv->clk[MT6878_CLK_AUD_F26M]);
+	mt6878_afe_disable_gates(afe);
+}
+
+static void mt6878_clk_put_action(void *data)
+{
+	struct clk *clk = data;
+
+	clk_put(clk);
+}
+
+static struct clk *mt6878_afe_get_etdm_clk(struct mtk_base_afe *afe,
+					   unsigned int id)
+{
+	struct of_phandle_args clkspec = {
+		.args_count = 1,
+	};
+
+	if (!afe->dev->parent || !afe->dev->parent->of_node)
+		return ERR_PTR(-ENODEV);
+
+	clkspec.np = afe->dev->parent->of_node;
+	clkspec.args[0] = id;
+	return of_clk_get_from_provider(&clkspec);
+}
+
+/*
+ * The ETDM_IN4/OUT4 sub-block gates are registered by the parent audiosys
+ * clock controller (which is also the AFE node's parent). They are not part
+ * of the AFE node's clock list, so resolve them directly from that provider
+ * and drive them through the clock framework with the rest of the audiosys
+ * gates.
+ */
+int mt6878_afe_etdm_clk_enable(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+	int ret;
+
+	ret = clk_prepare_enable(afe_priv->etdm_in4_clk);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(afe_priv->etdm_out4_clk);
+	if (ret)
+		clk_disable_unprepare(afe_priv->etdm_in4_clk);
+
+	return ret;
+}
+
+void mt6878_afe_etdm_clk_disable(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+
+	clk_disable_unprepare(afe_priv->etdm_out4_clk);
+	clk_disable_unprepare(afe_priv->etdm_in4_clk);
 }
 
 int mt6878_init_clock(struct mtk_base_afe *afe)
@@ -540,27 +511,32 @@ int mt6878_init_clock(struct mtk_base_afe *afe)
 		return -ENOMEM;
 
 	for (i = 0; i < MT6878_CLK_NUM; i++) {
-		/*
-		 * The I2S/FM master-clock muxes (i2sin1_m_sel, fmi2s_m_sel) and
-		 * their dividers (apll12_div_i2sin1, apll12_div_fmi2s) are only
-		 * needed for the external I2S/ETDM paths and are not provided by
-		 * the mainline topckgen driver; treat them as optional until
-		 * those DAIs are added.  The internal ADDA downlink does not use
-		 * them.
-		 */
-		if (i == MT6878_CLK_TOP_I2SIN1_M_SEL ||
-		    i == MT6878_CLK_TOP_FMI2S_M_SEL ||
-		    i == MT6878_CLK_TOP_APLL12_DIV_I2SIN1 ||
-		    i == MT6878_CLK_TOP_APLL12_DIV_FMI2S)
-			afe_priv->clk[i] = devm_clk_get_optional(afe->dev,
-								 aud_clks[i]);
-		else
-			afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
+		afe_priv->clk[i] = devm_clk_get(afe->dev, aud_clks[i]);
 		if (IS_ERR(afe_priv->clk[i]))
 			return dev_err_probe(afe->dev, PTR_ERR(afe_priv->clk[i]),
 					     "devm_clk_get %s failed\n",
 					     aud_clks[i]);
 	}
+
+	afe_priv->etdm_in4_clk = mt6878_afe_get_etdm_clk(afe,
+							 CLK_AFE_ETDM_IN4);
+	if (IS_ERR(afe_priv->etdm_in4_clk))
+		return dev_err_probe(afe->dev, PTR_ERR(afe_priv->etdm_in4_clk),
+				     "failed to get ETDM IN4 clock\n");
+	ret = devm_add_action_or_reset(afe->dev, mt6878_clk_put_action,
+				       afe_priv->etdm_in4_clk);
+	if (ret)
+		return ret;
+
+	afe_priv->etdm_out4_clk = mt6878_afe_get_etdm_clk(afe,
+							  CLK_AFE_ETDM_OUT4);
+	if (IS_ERR(afe_priv->etdm_out4_clk))
+		return dev_err_probe(afe->dev, PTR_ERR(afe_priv->etdm_out4_clk),
+				     "failed to get ETDM OUT4 clock\n");
+	ret = devm_add_action_or_reset(afe->dev, mt6878_clk_put_action,
+				       afe_priv->etdm_out4_clk);
+	if (ret)
+		return ret;
 
 	afe_priv->topckgen = syscon_regmap_lookup_by_phandle(np,
 							     "mediatek,topckgen");
@@ -580,13 +556,8 @@ int mt6878_init_clock(struct mtk_base_afe *afe)
 		return dev_err_probe(afe->dev, PTR_ERR(afe_priv->infracfg),
 				     "cannot find infracfg controller\n");
 
-	/* program the audio APLL control words (stock init values) */
-	regmap_write(afe_priv->apmixedsys, MT6878_APLL1_CON_REG,
-		     MT6878_APLL1_CON_VAL);
-	regmap_write(afe_priv->apmixedsys, MT6878_APLL2_CON_REG,
-		     MT6878_APLL2_CON_VAL);
+	/* APLL2 rate is programmed through the clock framework when needed */
 	afe_priv->apll2_enabled = false;
-	afe_priv->apll2_audio_h_gated = false;
 
 	ret = mt6878_afe_disable_apll(afe);
 	if (ret)

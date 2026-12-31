@@ -139,6 +139,10 @@ struct mt6878_afe_private {
 	struct regmap *apmixedsys;
 	struct regmap *infracfg;
 
+	/* ETDM_OUT4/IN4 gate clocks from the parent audiosys controller */
+	struct clk *etdm_in4_clk;
+	struct clk *etdm_out4_clk;
+
 	/* per-DAI private data, indexed by DAI id */
 	void *dai_priv[MT6878_DAI_NUM];
 

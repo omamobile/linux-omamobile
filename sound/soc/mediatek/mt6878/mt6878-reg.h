@@ -25,7 +25,9 @@
 /* ---- Top level: audio sub-block clock gates and engine enable ---- */
 /*
  * AUDIO_TOP_CON0..CON4 are the AFE's own clock-gate registers (a cleared bit
- * ungates the corresponding sub-block). AUDIO_ENGEN_CON0 bits 0 and 1 enable
+ * ungates the corresponding sub-block). They are the backing registers of the
+ * audiosys clock gates and are driven through that clock controller (not by
+ * direct AFE register writes). AUDIO_ENGEN_CON0 bits 0 and 1 enable
  * the audio engine generators (26 MHz base + the second generator the downlink
  * engine needs); the stock driver sets both (reg reads 0x3 during playback).
  * Bit 3 is the APLL2 engine enable used by the ETDM I2S speaker path; bit 2
@@ -397,11 +399,9 @@
 #define RG_I2S4_OUT_BCK_NEG_EG_LATCH_SFT	20
 
 /*
- * ETDM sub-block clock gates live in AUDIO_TOP_CON2 (PDN bits: 1 = gated).
- * ETDM_OUT4 shares the I2S4 pad with ETDM_IN4, so both gates are ungated.
+ * ETDM sub-block clock gates live in AUDIO_TOP_CON2 and are driven through
+ * the parent audiosys clock controller by mt6878_afe_etdm_clk_enable().
  */
-#define AUDIO_TOP_CON2_PDN_ETDM_IN4	BIT(9)
-#define AUDIO_TOP_CON2_PDN_ETDM_OUT4	BIT(17)
 
 /*
  * Connection matrix: route a downlink memif into the ETDM_OUT4 output ports.

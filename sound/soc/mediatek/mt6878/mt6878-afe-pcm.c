@@ -514,15 +514,10 @@ static int mt6878_afe_runtime_resume(struct device *dev)
 	regcache_cache_only(afe->regmap, false);
 
 	/*
-	 * Ungate the AFE sub-block clocks first (volatile, written straight to
-	 * the hardware), so that the cache sync below reaches every block.
+	 * The audiosys sub-block gates are enabled through the clock framework
+	 * by mt6878_afe_enable_clock(), so the cache sync only restores the
+	 * registers owned by the AFE driver.
 	 */
-	regmap_write(afe->regmap, AUDIO_TOP_CON0, 0);
-	regmap_write(afe->regmap, AUDIO_TOP_CON1, 0);
-	regmap_write(afe->regmap, AUDIO_TOP_CON2, 0);
-	regmap_write(afe->regmap, AUDIO_TOP_CON3, 0);
-	regmap_write(afe->regmap, AUDIO_TOP_CON4, 0);
-
 	ret = regcache_sync(afe->regmap);
 	if (ret)
 		dev_err(dev, "failed to restore registers: %d\n", ret);

@@ -15,6 +15,7 @@
 #include <linux/mfd/samsung/s2mpg10.h>
 #include <linux/mfd/samsung/s2mpg11.h>
 #include <linux/mfd/samsung/s2mpg12.h>
+#include <linux/mfd/samsung/s2mpg13.h>
 #include <linux/mfd/samsung/s2mpg14.h>
 #include <linux/mfd/samsung/s2mps11.h>
 #include <linux/mfd/samsung/s2mps14.h>
@@ -643,6 +644,47 @@ static struct regmap_irq_chip_data *sec_irq_init_s2mpg12(struct sec_pmic_dev *se
 	return irq_data;
 }
 
+/*
+ * The S2MPG13 sends its in-band interrupts to the same VGPIO2AP latch as the
+ * S2MPG12, as source PMIC_S. Nothing here handles them, and a source the
+ * bootloader left unmasked and pending re-raises the shared line as fast as
+ * the S2MPG12 handler acknowledges it. Mask every PM source and both in-band
+ * regions, as Google's driver does at init (s2mpg13_set_interrupt(),
+ * drivers/mfd/s2mpg13-notifier.c in kernel/google-modules/soc/gs). A failure
+ * only warns: the sub-PMIC's LDOs matter more than an unmasked line.
+ */
+static struct regmap_irq_chip_data *sec_irq_init_s2mpg13(struct sec_pmic_dev *sec_pmic)
+{
+	struct device *dev = sec_pmic->dev;
+	struct regmap *regmap_common;
+	unsigned int reg;
+	int ret;
+
+	for (reg = S2MPG13_PMIC_INT1M; reg <= S2MPG13_PMIC_INT4M; reg++) {
+		ret = regmap_write(sec_pmic->regmap_pmic, reg, 0xff);
+		if (ret) {
+			dev_warn(dev, "failed to mask PMIC interrupts: %d\n", ret);
+			return NULL;
+		}
+	}
+
+	regmap_common = dev_get_regmap(dev, "common");
+	if (!regmap_common) {
+		dev_warn(dev, "no common regmap: in-band interrupts left unmasked\n");
+		return NULL;
+	}
+
+	for (reg = S2MPG13_COMMON_IBIM1; reg <= S2MPG13_COMMON_IBIM2; reg++) {
+		ret = regmap_write(regmap_common, reg, 0xff);
+		if (ret) {
+			dev_warn(dev, "failed to mask in-band interrupts: %d\n", ret);
+			return NULL;
+		}
+	}
+
+	return NULL;
+}
+
 static int s2mpg14_irq_ack_vgpio(void *irq_drv_data)
 {
 	struct regmap *vgpio2ap = irq_drv_data;
@@ -738,6 +780,7 @@ struct regmap_irq_chip_data *sec_irq_init(struct sec_pmic_dev *sec_pmic)
 	case S2MPG12:
 		return sec_irq_init_s2mpg12(sec_pmic);
 	case S2MPG13:
+		return sec_irq_init_s2mpg13(sec_pmic);
 	case S2MPG15:
 		/* No interrupt line described for it yet: LDOs only. */
 		return NULL;

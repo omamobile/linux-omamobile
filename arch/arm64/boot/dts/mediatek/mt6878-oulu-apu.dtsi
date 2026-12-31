@@ -3,8 +3,8 @@
  * Motorola Edge 2025 (oulu, MT6878) APU/MDLA modular device-tree fragment.
  *
  * Include after the MT6878 SoC base DTSI and the soc/power-domain fragment.
- * Every node is disabled by default; enable it from a bring-up overlay only
- * after the gated bring-up steps (T0-T5 in device/oulu/ports/apu.md) pass.
+ * All APU nodes are disabled by default; the board stage enables the APU
+ * bring-up stack, while MDLA remains disabled and keeps its iommus property.
  *
  * Addresses, interrupts and rpmsg child names come from the Motorola
  * GPL-2.0 kernel-kernel_device_modules-6.1 source (W1VDS commit
@@ -12,9 +12,11 @@
  *
  * Dependencies supplied by other fragments:
  *  - APU power domain (MT6878_POWER_DOMAIN_APU) and clocks: soc fragment.
- *  - APU IOMMU: both apusys_rv and mdla attach to the APU_CODE L42 port
- *    domain (M4U_L42_P1_APU_CODE); the IOMMU shares the APU power rail, so
- *    hardware setup is deferred by the IOMMU driver until runtime resume.
+ *  - APU IOMMU: mtk_iommu MT6878 APU data supports the five regions, legacy
+ *    port-ID domain decoding (M4U_L42_P0_APU_DATA/M4U_L42_P1_APU_CODE) and
+ *    bank0 TLB sync. Both apusys_rv and mdla attach to the APU_CODE domain;
+ *    the IOMMU shares the APU power rail, so hardware setup must run from
+ *    the APU power-on window.
  *  - APU supplies (mt6319_6_vbuck3/vapu, mt6363_vsram_apu, mt6363_vbuck4):
  *    PMIC/regulator fragment; optional vapu-supply/vcore-supply/vsram-supply
  *    can be added here once those labels exist.
@@ -55,11 +57,13 @@
 	};
 
 	/*
-	 * APU IOMMU: bound by mainline mtk_iommu MT6878 APU platform data
-	 * (one-bank APU aperture in the SoC branch). The APU branch's separate
-	 * mtk-apu-iommu scaffold driver was dropped as a duplicate match; the
-	 * four-bank SMMU1 wrapper remains a follow-up in mtk_iommu. Only the
-	 * main IRQ (597) is described until that driver supports four banks.
+	 * APU IOMMU stage 1: bindable so the MT6878 APU platform data
+	 * (five IOVA regions, legacy DOM decoding, TLB sync, reserved fixes)
+	 * is available. apusys_rv and mdla attach to the APU_CODE domain;
+	 * probe only ioremaps the registers and does not touch the hardware.
+	 * Banks 1..4 are TF-A owned; only main IRQ 0 (SPI 597) is described
+	 * because the driver is single-bank. Adding SPI 598..601 requires the
+	 * full five-bank driver first.
 	 */
 	apu_iommu: iommu@19010000 {
 		compatible = "mediatek,mt6878-apu-iommu";

@@ -15,13 +15,15 @@
  * TF-A GPS common_on sequence, boots the GPS L1 DSP, enables the USRT and
  * services the link0 MCUB mailbox IRQ for the DSP->AP handshake. It waits for
  * RAMCODE_READY and then tears the DSP and the common domain back down, so
- * the probe leaves the hardware off. The GPS EMI base is read from the
- * bootloader-patched "emi-addr" property; hardware bring-up is gated behind
- * the probe_power module parameter. The GNSS data link is not implemented yet.
+ * the probe leaves the hardware off. The probe reports failure if the DSP
+ * does not ACK, the MCUB mailbox fails or RAMCODE_READY times out. The GPS
+ * EMI base comes from the bootloader-patched "emi-addr" property; if that
+ * property is absent or still zero the probe skips the hardware bring-up.
  *
  * Copyright (c) 2026 Jan Benedikt <karagos01@gmail.com>
  */
 
+#include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -66,6 +68,9 @@
 #define GPS_MCUB_D2A_REG_READ_READY	0x2
 #define GPS_MCUB_D2A_REQUEST_ACTION	0x4
 #define GPS_MCUB_D2A_RESET_DONE		0x8
+#define GPS_MCUB_D2A_DEAD_MASK		0xffff0000
+#define GPS_MCUB_D2A_DEAD_MAGIC		0xdead0000
+#define GPS_MCUB_DRAIN_MAX		32
 
 /* magic the TF-A expects in x2 of the SET_FLAG call */
 #define GPS_SMC_SET_FLAG_MAGIC		0xdb9db9
@@ -91,15 +96,12 @@ struct mtk_gnss {
 	phys_addr_t emi_base;
 	int irq_mcub;			/* link0 MCUB mailbox IRQ (SPI 381) */
 	struct completion ramcode;	/* completed when the DSP posts RAMCODE_READY */
+	int mcub_error;			/* fatal error reported by the MCUB handler */
+	atomic_t irq_quiesced;		/* MCUB IRQ masked after a fatal event */
 };
 
-static bool probe_power;
-module_param(probe_power, bool, 0444);
-MODULE_PARM_DESC(probe_power,
-		 "On probe, exercise the TF-A GPS power SMC and read back the conn_infra version");
-
-static unsigned long gps_smc(unsigned long opid, unsigned long a2,
-			     unsigned long a3, unsigned long *out_a1)
+static long gps_smc(unsigned long opid, unsigned long a2,
+		    unsigned long a3, unsigned long *out_a1)
 {
 	struct arm_smccc_res res;
 
@@ -107,62 +109,150 @@ static unsigned long gps_smc(unsigned long opid, unsigned long a2,
 		      0, 0, 0, 0, &res);
 	if (out_a1)
 		*out_a1 = res.a1;
-	return res.a0;
+	return (long)res.a0;
 }
 
 /* USRT control needs four args (link, on, dma_mode, 1byte_mode) */
-static void gps_usrt_ctrl(unsigned long link, bool on)
+static long gps_usrt_ctrl(unsigned long link, bool on)
 {
 	struct arm_smccc_res res;
 
 	/* driver default runtime cfg: DMA mode on, not 1-byte */
 	arm_smccc_smc(MTK_SIP_KERNEL_GPS_CONTROL, GPS_SMC_USRT_CTRL,
 		      link, on, 1, 0, 0, 0, &res);
+	return (long)res.a0;
 }
 
 /*
  * Read the GPS MCUB mailbox (DSP->AP). TF-A returns HW_OKAY (0) in a0 and the
- * d2a flag/data words in a1..a3. Returns the flag (0 if none or on error).
+ * d2a flag/data words in a1..a3.
+ *
+ * Return: 0 on success (with *flag possibly 0 if no event is pending), or a
+ * negative error on SMC failure.
  */
-static u32 gps_mcub_get(unsigned long link, u32 *d0, u32 *d1)
+static int gps_mcub_get(unsigned long link, u32 *flag, u32 *d0, u32 *d1)
 {
 	struct arm_smccc_res res;
+	long ret;
 
 	arm_smccc_smc(MTK_SIP_KERNEL_GPS_CONTROL, GPS_SMC_GET_MCUB_INFO,
 		      link, 0, 0, 0, 0, 0, &res);
-	if (res.a0 != 0)		/* HW_OKAY == 0 */
-		return 0;
+	ret = (long)res.a0;
+	if (ret)			/* HW_OKAY == 0 */
+		return ret < 0 ? ret : -EIO;
+	*flag = (u32)res.a1;
 	if (d0)
 		*d0 = res.a2;
 	if (d1)
 		*d1 = res.a3;
-	return (u32)res.a1;
+	return 0;
+}
+
+/*
+ * Mask the MCUB line from the threaded handler when a fatal mailbox error or a
+ * dead flag is seen, so a still-asserted level IRQ cannot storm.
+ */
+static void mtk_gnss_quiesce_mcub_irq(struct mtk_gnss *gnss)
+{
+	if (gnss->irq_mcub < 0)
+		return;
+	if (atomic_cmpxchg(&gnss->irq_quiesced, 0, 1) == 0)
+		disable_irq_nosync(gnss->irq_mcub);
+}
+
+/* Disable the MCUB line from process context after the wait or on failure. */
+static void mtk_gnss_disable_mcub_irq(struct mtk_gnss *gnss)
+{
+	if (gnss->irq_mcub < 0)
+		return;
+	if (atomic_cmpxchg(&gnss->irq_quiesced, 0, 1) == 0) {
+		disable_irq(gnss->irq_mcub);
+	} else {
+		/*
+		 * The threaded handler won the race and issued
+		 * disable_irq_nosync(). Wait for it to finish (including that
+		 * call) before teardown proceeds and the IRQ can be freed.
+		 */
+		synchronize_irq(gnss->irq_mcub);
+	}
 }
 
 /*
  * Link0 MCUB mailbox IRQ: the DSP raises it when it posts a DSP->AP (d2a)
- * event. Drain all pending flags (clearing each, as a level IRQ requires),
- * and signal completion when the DSP reports its RAM code is running. This is
- * the real-time servicing the DSP's ROM->RAM-code handshake needs, which a
- * synchronous poll cannot provide.
+ * event. Drain pending flags (clearing each, as a level IRQ requires), and
+ * signal completion when the DSP reports its RAM code is running. The loop is
+ * bounded so a misbehaving source cannot spin in process context forever.
  */
 static irqreturn_t mtk_gnss_mcub_thread(int irq, void *data)
 {
 	struct mtk_gnss *gnss = data;
 	u32 flag, d0 = 0, d1 = 0;
-	bool handled = false;
+	bool handled = false, ramcode_ready = false;
+	long ret;
+	int err = 0;
+	int i;
 
-	while ((flag = gps_mcub_get(GPS_DATA_LINK_ID0, &d0, &d1))) {
+	for (i = 0; i < GPS_MCUB_DRAIN_MAX; i++) {
+		ret = gps_mcub_get(GPS_DATA_LINK_ID0, &flag, &d0, &d1);
+		if (ret < 0) {
+			dev_err(gnss->dev,
+				"MCUB mailbox read failed: %ld; masking irq\n",
+				ret);
+			handled = true;
+			err = (int)ret;
+			mtk_gnss_quiesce_mcub_irq(gnss);
+			break;
+		}
+		if (!flag)
+			break;
+
 		handled = true;
 		dev_info(gnss->dev, "MCUB d2a: flag %#06x d0 %#06x d1 %#06x\n",
 			 flag, d0, d1);
-		if ((flag & 0xffff0000) == 0xdead0000) {
-			dev_err(gnss->dev, "GPS DSP posted a dead flag\n");
+
+		if ((flag & GPS_MCUB_D2A_DEAD_MASK) ==
+		    GPS_MCUB_D2A_DEAD_MAGIC) {
+			dev_err(gnss->dev, "GPS DSP posted a dead flag %#06x\n",
+				flag);
+			ret = gps_smc(GPS_SMC_CLEAR_MCUB_D2A,
+				      GPS_DATA_LINK_ID0, flag, NULL);
+			if (ret)
+				dev_warn(gnss->dev,
+					 "clearing dead MCUB flag failed: %ld\n",
+					 ret);
+			err = -EIO;
+			mtk_gnss_quiesce_mcub_irq(gnss);
 			break;
 		}
-		gps_smc(GPS_SMC_CLEAR_MCUB_D2A, GPS_DATA_LINK_ID0, flag, NULL);
+
+		ret = gps_smc(GPS_SMC_CLEAR_MCUB_D2A, GPS_DATA_LINK_ID0,
+			      flag, NULL);
+		if (ret) {
+			dev_err(gnss->dev,
+				"clearing MCUB flag %#06x failed: %ld; masking irq\n",
+				flag, ret);
+			err = ret < 0 ? (int)ret : -EIO;
+			mtk_gnss_quiesce_mcub_irq(gnss);
+			break;
+		}
+
 		if (flag & GPS_MCUB_D2A_RAMCODE_READY)
-			complete(&gnss->ramcode);
+			ramcode_ready = true;
+	}
+
+	if (i == GPS_MCUB_DRAIN_MAX)
+		dev_warn(gnss->dev,
+			 "MCUB drain limit reached; more flags pending\n");
+
+	/*
+	 * Complete once after draining so a fatal error found in the same pass
+	 * is never hidden behind an earlier RAMCODE_READY completion.
+	 */
+	if (err) {
+		WRITE_ONCE(gnss->mcub_error, err);
+		complete(&gnss->ramcode);
+	} else if (ramcode_ready) {
+		complete(&gnss->ramcode);
 	}
 
 	return handled ? IRQ_HANDLED : IRQ_NONE;
@@ -209,43 +299,93 @@ static void mtk_gnss_conninfra_release(struct mtk_gnss *gnss)
 	       gnss->conn + CONN_INFRA_WAKEUP_GPS);
 }
 
+static void mtk_gnss_common_off(struct device *dev, struct mtk_gnss *gnss)
+{
+	long ret;
+
+	ret = gps_smc(GPS_SMC_COMMON_OFF_PART1, 0, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS common_off part1 failed: %ld\n", ret);
+
+	ret = gps_smc(GPS_SMC_COMMON_OFF_PART2, 0, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS common_off part2 (sleep prot) not clean: %ld\n",
+			 ret);
+
+	ret = gps_smc(GPS_SMC_SW_REQUEST_EMI_USAGE, 0, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS EMI usage release failed: %ld\n", ret);
+
+	ret = gps_smc(GPS_SMC_COMMON_OFF_PART3, 0, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS common_off part3 failed: %ld\n", ret);
+}
+
+static void mtk_gnss_release_hw(struct mtk_gnss *gnss)
+{
+	long ret;
+
+	ret = gps_smc(GPS_SMC_COMMON_ON_SET_FLAG, GPS_SMC_SET_FLAG_MAGIC, 0,
+		      NULL);
+	if (ret)
+		dev_warn(gnss->dev, "GPS common_on clear flag failed: %ld\n",
+			 ret);
+	mtk_gnss_conninfra_release(gnss);
+	mtk_connsys_power_off(gnss->cs, MTK_CONNSYS_GPS);
+}
+
 /*
  * Run the full GPS "common on" secure sequence (TF-A does the sensitive work;
  * we orchestrate the SMCs in the exact order the stock data-link driver uses
  * for this SoC configuration: CONNAC2 + TFA, no in-kernel conninfra driver,
  * so the A-die chip-id and A-die top-clock steps are all handled inside TF-A
- * and drop out of the host sequence). On success the whole GPS power domain
- * is up; we then tear it back down with "common off" so the probe is a clean,
- * self-contained bring-up test.
+ * and drop out of the host sequence). Then boot the L1 DSP, wait for its
+ * RAMCODE_READY event through the MCUB IRQ, and tear everything back down.
  */
 static int mtk_gnss_power_probe(struct mtk_gnss *gnss)
 {
 	struct device *dev = gnss->dev;
 	unsigned long ver = 0;
 	u32 emi_20msb;
+	long ret;
 	int err;
+
+	/*
+	 * The radio subsystems share conn_infra and the A-die, so serialize the
+	 * whole hardware sequence with WiFi/BT bring-up.
+	 */
+	mtk_connsys_bringup_begin(gnss->cs);
 
 	/* Shared supplies and A-die (refcounted against WiFi/BT). */
 	err = mtk_connsys_power_on(gnss->cs, MTK_CONNSYS_GPS);
-	if (err)
-		return dev_err_probe(dev, err, "failed to power on connsys\n");
+	if (err) {
+		dev_err_probe(dev, err, "failed to power on connsys\n");
+		goto out_bringup;
+	}
 
 	err = mtk_gnss_conninfra_wakeup(gnss);
 	if (err) {
+		mtk_gnss_conninfra_release(gnss);
 		mtk_connsys_power_off(gnss->cs, MTK_CONNSYS_GPS);
-		return err;
+		goto out_bringup;
 	}
 
 	/* tell TF-A the AP requests the GPS common domain on */
-	gps_smc(GPS_SMC_COMMON_ON_SET_FLAG, GPS_SMC_SET_FLAG_MAGIC, 1, NULL);
+	ret = gps_smc(GPS_SMC_COMMON_ON_SET_FLAG, GPS_SMC_SET_FLAG_MAGIC, 1,
+		      NULL);
+	if (ret) {
+		dev_err(dev, "GPS common_on set_flag failed: %ld\n", ret);
+		goto err_flag;
+	}
 
 	/* let the 3T 32k clock settle, as the downstream flow does */
 	udelay(200);
 
 	/* part1: TF-A polls conn_infra and returns its version in a1 */
-	if ((int)gps_smc(GPS_SMC_COMMON_ON_PART1, 0, 0, &ver) == -1) {
-		dev_err(dev, "GPS common_on part1 failed\n");
-		goto err_flag;
+	ret = gps_smc(GPS_SMC_COMMON_ON_PART1, 0, 0, &ver);
+	if (ret) {
+		dev_err(dev, "GPS common_on part1 failed: %ld\n", ret);
+		goto err_fail_handler;
 	}
 	dev_info(dev, "GPS common_on part1 ok: conn_infra ver %#010lx\n", ver);
 
@@ -255,47 +395,60 @@ static int mtk_gnss_power_probe(struct mtk_gnss *gnss)
 	 * reserved-memory base (top 20 bits of the 36-bit, 64KB-aligned addr).
 	 */
 	emi_20msb = (u32)((gnss->emi_base & GPS_EMI_REMAP_BASE_MASK) >> 16);
-	gps_smc(GPS_SMC_COMMON_ON_PART2, emi_20msb, 0, NULL);
+	ret = gps_smc(GPS_SMC_COMMON_ON_PART2, emi_20msb, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS common_on part2 (EMI remap) failed: %ld\n",
+			ret);
+		goto err_fail_handler;
+	}
 
 	/* part3 */
-	gps_smc(GPS_SMC_COMMON_ON_PART3, 1, 0, NULL);
+	ret = gps_smc(GPS_SMC_COMMON_ON_PART3, 1, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS common_on part3 failed: %ld\n", ret);
+		goto err_fail_handler;
+	}
 
 	/*
 	 * Tell TF-A the A-die chip id (MT6637). The stock data-link driver built
 	 * with the conninfra driver does this between part3 and part4; TF-A needs
 	 * it to finish the A-die clock setup the GPS DSP runs on.
 	 */
-	gps_smc(GPS_SMC_SET_ADIE_CHIPID, 0x6637, 0, NULL);
+	ret = gps_smc(GPS_SMC_SET_ADIE_CHIPID, 0x6637, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS set A-die chip id failed: %ld\n", ret);
+		goto err_fail_handler;
+	}
 
 	/* emi_usage_init: software bookkeeping only (EMI claimed at routing) */
 
 	/* part4 */
-	if ((int)gps_smc(GPS_SMC_COMMON_ON_PART4, 0, 0, NULL) == -1) {
-		dev_err(dev, "GPS common_on part4 failed\n");
-		gps_smc(GPS_SMC_COMMON_ON_INNER_FAIL, 0, 0, NULL);
-		goto err_flag;
+	ret = gps_smc(GPS_SMC_COMMON_ON_PART4, 0, 0, NULL);
+	if (ret) {
+		long cleanup_ret;
+
+		dev_err(dev, "GPS common_on part4 failed: %ld\n", ret);
+		cleanup_ret = gps_smc(GPS_SMC_COMMON_ON_INNER_FAIL, 0, 0, NULL);
+		if (cleanup_ret)
+			dev_warn(dev,
+				 "GPS common_on inner fail handler failed: %ld\n",
+				 cleanup_ret);
+		goto err_common_off;
 	}
 
 	/* bus_debug_flag: no-op on this SoC */
 
 	/* part5 */
-	if ((int)gps_smc(GPS_SMC_COMMON_ON_PART5, 0, 0, NULL) == -1) {
-		dev_err(dev, "GPS common_on part5 failed\n");
-		gps_smc(GPS_SMC_COMMON_ON_FAIL_HANDLER, 0, 0, NULL);
-		goto err_flag;
+	ret = gps_smc(GPS_SMC_COMMON_ON_PART5, 0, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS common_on part5 failed: %ld\n", ret);
+		goto err_fail_handler;
 	}
 
 	dev_info(dev,
 		 "GPS common_on COMPLETE: full secure power domain up (ver %#010lx)\n",
 		 ver);
 
-	/*
-	 * Bring the GPS L1 DSP up: TF-A sets its power state and polls for the
-	 * DSP's ACK (a0 != 0). A successful ACK means the DSP has booted from
-	 * the firmware the bootloader pre-staged in the connsys EMI and is now
-	 * alive - the first end-to-end sign of life from the GPS core itself.
-	 * (USRT/DMA data routing is a later step; here we just prove boot.)
-	 */
 	/*
 	 * Enable the MCUB mailbox IRQ so the DSP's DSP->AP events (RESET_DONE,
 	 * then RAMCODE_READY) are serviced in real time, claim EMI, bring the
@@ -304,66 +457,144 @@ static int mtk_gnss_power_probe(struct mtk_gnss *gnss)
 	 * handshake needs (a synchronous poll does not drive it).
 	 */
 	reinit_completion(&gnss->ramcode);
+	WRITE_ONCE(gnss->mcub_error, 0);
+	atomic_set(&gnss->irq_quiesced, 0);
 	if (gnss->irq_mcub >= 0)
 		enable_irq(gnss->irq_mcub);
 
-	gps_smc(GPS_SMC_SW_REQUEST_EMI_USAGE, 1, 0, NULL);	/* claim EMI */
+	ret = gps_smc(GPS_SMC_SW_REQUEST_EMI_USAGE, 1, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS EMI usage claim failed: %ld\n", ret);
+		err = ret < 0 ? (int)ret : -EIO;
+		goto err_emi_claim;
+	}
 
-	gps_smc(GPS_SMC_PWR_STAT_CTRL, GPS_L1_DSP_ON, 0, NULL);
-	if (gps_smc(GPS_SMC_SET_DSP_ON_POLL_ACK, GPS_DATA_LINK_ID0, 0, NULL))
+	ret = gps_smc(GPS_SMC_PWR_STAT_CTRL, GPS_L1_DSP_ON, 0, NULL);
+	if (ret) {
+		dev_err(dev, "GPS L1 DSP power-on request failed: %ld\n", ret);
+		err = ret < 0 ? (int)ret : -EIO;
+		goto err_dsp_off;
+	}
+
+	ret = gps_smc(GPS_SMC_SET_DSP_ON_POLL_ACK, GPS_DATA_LINK_ID0, 0, NULL);
+	if (ret < 0) {
+		dev_err(dev, "GPS L1 DSP ON poll failed: %ld\n", ret);
+		err = (int)ret;
+		goto err_dsp_off;
+	}
+	if (ret) {
 		dev_info(dev, "GPS L1 DSP ON: DSP booted and ACKed\n");
-	else
+	} else {
 		dev_err(dev, "GPS L1 DSP ON: no ACK (DSP did not boot)\n");
+		err = -EIO;
+		goto err_dsp_off;
+	}
 
-	gps_usrt_ctrl(GPS_DATA_LINK_ID0, true);
+	ret = gps_usrt_ctrl(GPS_DATA_LINK_ID0, true);
+	if (ret) {
+		dev_err(dev, "GPS USRT enable failed: %ld\n", ret);
+		err = ret < 0 ? (int)ret : -EIO;
+		goto err_dsp_off;
+	}
 
-	if (wait_for_completion_timeout(&gnss->ramcode, msecs_to_jiffies(3000)))
-		dev_info(dev, "GPS DSP RAMCODE_READY: GNSS firmware is running!\n");
-	else
-		dev_warn(dev, "GPS DSP: no RAMCODE_READY within 3s\n");
+	if (gnss->irq_mcub >= 0) {
+		if (!wait_for_completion_timeout(&gnss->ramcode,
+						 msecs_to_jiffies(3000))) {
+			dev_err(dev, "GPS DSP: no RAMCODE_READY within 3s\n");
+			err = -ETIMEDOUT;
+		} else {
+			err = READ_ONCE(gnss->mcub_error);
+			if (err)
+				dev_err(dev,
+					"GPS MCUB mailbox fatal error: %d\n",
+					err);
+			else
+				dev_info(dev,
+					 "GPS DSP RAMCODE_READY: GNSS firmware is running!\n");
+		}
+	} else {
+		dev_err(dev,
+			"no MCUB irq; cannot service DSP RAMCODE handshake\n");
+		err = -ENXIO;
+	}
 
-	if (gnss->irq_mcub >= 0)
-		disable_irq(gnss->irq_mcub);
+err_dsp_off:
+	mtk_gnss_disable_mcub_irq(gnss);
 
 	/* turn the USRT and the DSP back off before unwinding the common domain */
-	gps_usrt_ctrl(GPS_DATA_LINK_ID0, false);
-	gps_smc(GPS_SMC_PWR_STAT_CTRL, GPS_L1_DSP_OFF, 0, NULL);
-	gps_smc(GPS_SMC_SET_CFG_DSP_MEM_OFF, GPS_L1_DSP_OFF, GPS_DATA_LINK_ID0, NULL);
+	ret = gps_usrt_ctrl(GPS_DATA_LINK_ID0, false);
+	if (ret)
+		dev_warn(dev, "GPS USRT disable failed: %ld\n", ret);
+	ret = gps_smc(GPS_SMC_PWR_STAT_CTRL, GPS_L1_DSP_OFF, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS L1 DSP power-off request failed: %ld\n",
+			 ret);
+	ret = gps_smc(GPS_SMC_SET_CFG_DSP_MEM_OFF, GPS_L1_DSP_OFF,
+		      GPS_DATA_LINK_ID0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS DSP memory off failed: %ld\n", ret);
 
-	/* --- common off: tear the domain back down --- */
-	gps_smc(GPS_SMC_COMMON_OFF_PART1, 0, 0, NULL);
-	if (gps_smc(GPS_SMC_COMMON_OFF_PART2, 0, 0, NULL) != 0)
-		dev_warn(dev, "GPS common_off part2 (sleep prot) not clean\n");
-	gps_smc(GPS_SMC_SW_REQUEST_EMI_USAGE, 0, 0, NULL);	/* release EMI */
-	gps_smc(GPS_SMC_COMMON_OFF_PART3, 0, 0, NULL);
+	mtk_gnss_common_off(dev, gnss);
+	mtk_gnss_release_hw(gnss);
+	goto out_bringup;
 
-	gps_smc(GPS_SMC_COMMON_ON_SET_FLAG, GPS_SMC_SET_FLAG_MAGIC, 0, NULL);
-	mtk_gnss_conninfra_release(gnss);
-	mtk_connsys_power_off(gnss->cs, MTK_CONNSYS_GPS);
-	return 0;
+err_emi_claim:
+	mtk_gnss_disable_mcub_irq(gnss);
+	mtk_gnss_common_off(dev, gnss);
+	mtk_gnss_release_hw(gnss);
+	goto out_bringup;
+
+err_common_off:
+	mtk_gnss_common_off(dev, gnss);
+	goto err_flag;
+
+err_fail_handler:
+	ret = gps_smc(GPS_SMC_COMMON_ON_FAIL_HANDLER, 0, 0, NULL);
+	if (ret)
+		dev_warn(dev, "GPS common_on fail handler failed: %ld\n", ret);
+	mtk_gnss_common_off(dev, gnss);
 
 err_flag:
-	gps_smc(GPS_SMC_COMMON_ON_SET_FLAG, GPS_SMC_SET_FLAG_MAGIC, 0, NULL);
-	mtk_gnss_conninfra_release(gnss);
-	mtk_connsys_power_off(gnss->cs, MTK_CONNSYS_GPS);
-	return -EIO;
+	err = -EIO;
+	mtk_gnss_release_hw(gnss);
+
+out_bringup:
+	mtk_connsys_bringup_end(gnss->cs);
+	return err;
 }
 
 static int mtk_gnss_get_emi_base(struct device *dev, struct mtk_gnss *gnss)
 {
 	const __be32 *prop;
+	phys_addr_t base;
 	int len;
 
 	prop = of_get_property(dev->of_node, "emi-addr", &len);
-	if (!prop || len < sizeof(*prop))
-		return -EINVAL;
+	if (!prop) {
+		dev_warn(dev, "no emi-addr property; GNSS bring-up disabled\n");
+		return 0;
+	}
 
-	gnss->emi_base = be32_to_cpup(prop);
-	if (len >= 8)
-		gnss->emi_base = (gnss->emi_base << 32) | be32_to_cpup(prop + 1);
-	if (!gnss->emi_base)
+	if (len != sizeof(u64)) {
+		dev_err(dev, "invalid emi-addr length %d (expected 8)\n", len);
 		return -EINVAL;
+	}
 
+	base = be32_to_cpup(prop);
+	base = (base << 32) | be32_to_cpup(prop + 1);
+	if (!base) {
+		dev_warn(dev, "emi-addr not patched; GNSS bring-up disabled\n");
+		return 0;
+	}
+
+	if (base & ~GPS_EMI_REMAP_BASE_MASK) {
+		dev_err(dev,
+			"invalid emi-addr %pa: expected 64KB-aligned 36-bit base\n",
+			&base);
+		return -EINVAL;
+	}
+
+	gnss->emi_base = base;
 	return 0;
 }
 
@@ -386,7 +617,7 @@ static int mtk_gnss_probe(struct platform_device *pdev)
 
 	ret = mtk_gnss_get_emi_base(dev, gnss);
 	if (ret)
-		return dev_err_probe(dev, ret, "no valid emi-addr\n");
+		return dev_err_probe(dev, ret, "invalid emi-addr\n");
 
 	/*
 	 * The conn_infra window overlaps the one the connsys/WiFi/BT drivers
@@ -402,26 +633,31 @@ static int mtk_gnss_probe(struct platform_device *pdev)
 
 	/* link0 MCUB mailbox IRQ = DT interrupt index 2 (SPI 381) */
 	init_completion(&gnss->ramcode);
-	gnss->irq_mcub = platform_get_irq(pdev, 2);
-	if (gnss->irq_mcub >= 0) {
-		int ret = devm_request_threaded_irq(dev, gnss->irq_mcub, NULL,
-						    mtk_gnss_mcub_thread,
-						    IRQF_ONESHOT | IRQF_NO_AUTOEN,
-						    "gps_mb0", gnss);
+	atomic_set(&gnss->irq_quiesced, 0);
+	ret = platform_get_irq_optional(pdev, 2);
+	if (ret < 0) {
+		if (ret != -ENXIO)
+			return dev_err_probe(dev, ret,
+					     "failed to get MCUB irq\n");
+		dev_warn(dev, "no MCUB irq in DT; RAMCODE handshake disabled\n");
+		gnss->irq_mcub = ret;
+	} else {
+		gnss->irq_mcub = ret;
+		ret = devm_request_threaded_irq(dev, gnss->irq_mcub, NULL,
+						mtk_gnss_mcub_thread,
+						IRQF_ONESHOT | IRQF_NO_AUTOEN,
+						"gps_mb0", gnss);
 		if (ret)
 			return dev_err_probe(dev, ret, "request MCUB irq\n");
-	} else {
-		dev_warn(dev, "no MCUB irq in DT; RAMCODE handshake disabled\n");
 	}
 
 	platform_set_drvdata(pdev, gnss);
 	dev_info(dev, "MediaTek connsys GNSS driver probed\n");
 
-	if (probe_power)
-		return mtk_gnss_power_probe(gnss);
+	if (!gnss->emi_base)
+		return 0;
 
-	dev_info(dev, "probe_power not set; skipping SMC power test\n");
-	return 0;
+	return mtk_gnss_power_probe(gnss);
 }
 
 static const struct of_device_id mtk_gnss_of_match[] = {

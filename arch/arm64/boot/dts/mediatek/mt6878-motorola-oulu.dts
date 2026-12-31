@@ -332,7 +332,9 @@
  */
 &{/soc/modem@10209000} { status = "okay"; };
 
-/* Verified TEE /mobicore and JIIOV fingerprint board control. */
+/* Bring-up enable for TEE /mobicore and JIIOV fingerprint board control.
+ * Not runtime-validated end to end on oulu yet.
+ */
 &mobicore { status = "okay"; };
 &oulu_spi1 { status = "okay"; };
 &jiiov_tee { status = "okay"; };

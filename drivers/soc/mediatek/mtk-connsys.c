@@ -24,6 +24,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -31,8 +32,11 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/soc/mediatek/mtk-connsys.h>
+#include <linux/soc/mediatek/mtk-wifi-dma.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include <linux/spinlock.h>
+
+#if IS_ENABLED(CONFIG_MTK_CONNSYS)
 
 /* conn_infra_rgu_on */
 #define CONN_INFRA_OFF_TOP_PWR_CTL	0x00000
@@ -1199,8 +1203,14 @@ struct mtk_connsys *devm_mtk_connsys_get(struct device *dev)
 	if (!cs)
 		return ERR_PTR(-EPROBE_DEFER);
 
-	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER))
+	ret = mtk_wifi_dma_pool_attach(dev);
+	if (ret)
+		return ERR_PTR(ret);
+
+	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		of_reserved_mem_device_release(dev);
 		return ERR_PTR(-EINVAL);
+	}
 
 	return cs;
 }
@@ -1362,3 +1372,5 @@ module_platform_driver(mtk_connsys_driver);
 
 MODULE_DESCRIPTION("MediaTek connectivity subsystem power control");
 MODULE_LICENSE("GPL");
+
+#endif /* IS_ENABLED(CONFIG_MTK_CONNSYS) */

@@ -60,9 +60,22 @@ config MTK_REGULATOR_COUPLER
 	default ARCH_MEDIATEK
 	depends on REGULATOR
 
+config MTK_WIFI_DMA_POOL
+	bool "MediaTek stock-bootloader WiFi restricted DMA pool support"
+	default y if ARCH_MEDIATEK
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on OF_RESERVED_MEM && DMA_RESTRICTED_POOL && SWIOTLB
+	help
+	  Support the WiFi WFDMA restricted DMA pool that the stock MediaTek
+	  bootloader appends as a no-map shared-dma-pool reserved-memory node.
+	  The pool is kept linearly mapped and attached to the WiFi device as
+	  a restricted DMA pool.  This must be built-in, as the early
+	  reserved-memory fixup runs before paging_init().
+
 config MTK_CONNSYS
 	tristate "MediaTek connectivity subsystem power control"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
+	depends on MTK_WIFI_DMA_POOL
 	depends on HAVE_ARM_SMCCC && OF
 	depends on REGULATOR
 	select MFD_SYSCON

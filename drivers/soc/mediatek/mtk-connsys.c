@@ -339,7 +339,6 @@ struct mtk_connsys {
 	struct regulator_bulk_data rf_supplies[ARRAY_SIZE(mtk_connsys_rf_supplies)];
 	phys_addr_t emi_base;
 	phys_addr_t emi_size;
-	bool xtal_52m;
 
 	/* Protects the radio state */
 	struct mutex lock;
@@ -709,7 +708,8 @@ static int mtk_connsys_adie_cfg(struct mtk_connsys *cs)
 	unsigned long flags;
 	int ret;
 
-	cs_wr(cs, SYSRAM_CLOCK_TYPE, cs->xtal_52m ? 2 : 1);
+	/* PLL and AFE settings below assume a 26 MHz reference */
+	cs_wr(cs, SYSRAM_CLOCK_TYPE, 1);
 
 	/* CONN_WF_CTRL2 tells the A-die the clock frequency while it is reset */
 	if (cs->pins_adie_cfg) {
@@ -1296,7 +1296,9 @@ static int mtk_connsys_probe(struct platform_device *pdev)
 	mutex_init(&cs->lock);
 	mutex_init(&cs->bringup_lock);
 	spin_lock_init(&cs->spi_lock);
-	cs->xtal_52m = of_property_read_bool(dev->of_node, "mediatek,xtal-52mhz");
+	if (of_property_read_bool(dev->of_node, "mediatek,xtal-52mhz"))
+		return dev_err_probe(dev, -EOPNOTSUPP,
+				     "52 MHz reference crystal is not supported\n");
 
 	/* Also mapped by the radio drivers, so don't request it */
 	cs->base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);

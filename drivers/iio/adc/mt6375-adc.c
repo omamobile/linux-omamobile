@@ -148,11 +148,14 @@ static int mt6375_adc_read_scale(struct mt6375_priv *priv, int chan, int *val1, 
 	case MT6375_ADC_VBAT:
 	case MT6375_ADC_VREFTS:
 	case MT6375_ADC_TS:
+		/* 1250 uV/LSB, expressed in IIO millivolts */
 		*val1 = 1250;
-		return IIO_VAL_INT;
+		*val2 = 1000;
+		return IIO_VAL_FRACTIONAL;
 	case MT6375_ADC_CHGVIN:
 		*val1 = 6250;
-		return IIO_VAL_INT;
+		*val2 = 1000;
+		return IIO_VAL_FRACTIONAL;
 	case MT6375_ADC_USBDP:
 	case MT6375_ADC_IBUS:
 	case MT6375_ADC_IBAT:
@@ -162,14 +165,20 @@ static int mt6375_adc_read_scale(struct mt6375_priv *priv, int chan, int *val1, 
 	case MT6375_ADC_SBU1:
 	case MT6375_ADC_SBU2:
 		*val1 = 2500;
-		return IIO_VAL_INT;
+		*val2 = 1000;
+		return IIO_VAL_FRACTIONAL;
 	case MT6375_ADC_TEMPJC:
+		/* raw counts are degrees C after the -56 offset; IIO_TEMP is mC */
+		*val1 = 1000;
+		return IIO_VAL_INT;
 	case MT6375_ADC_FGCIC1:
+		/* raw counts are milliamps */
 		*val1 = 1;
 		return IIO_VAL_INT;
 	case MT6375_ADC_PDVBUS:
 		*val1 = 25000;
-		return IIO_VAL_INT;
+		*val2 = 1000;
+		return IIO_VAL_FRACTIONAL;
 	case MT6375_ADC_BATON:
 	case MT6375_ADC_VREF:
 		/* 12-bit conversion of a 2.76 V full scale, in mV */

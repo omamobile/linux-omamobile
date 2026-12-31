@@ -102,7 +102,8 @@ static int mt6375_gauge_get_voltage(struct mt6375_gauge_data *ddata, int *uV)
 	ret = iio_read_channel_processed(ddata->vbat_chan, &val);
 	if (ret < 0)
 		return ret;
-	*uV = val;
+	/* IIO reports millivolts; power_supply expects microvolts */
+	*uV = val * 1000;
 	return 0;
 }
 
@@ -190,6 +191,8 @@ static int mt6375_gauge_get_health(struct mt6375_gauge_data *ddata, int *health)
 	return 0;
 }
 
+static void mt6375_gauge_unlatch(struct mt6375_gauge_data *ddata);
+
 /* Latch the fuel-gauge accumulator so FG_CAR can be read coherently. */
 static int mt6375_gauge_latch(struct mt6375_gauge_data *ddata)
 {
@@ -211,12 +214,15 @@ static int mt6375_gauge_latch(struct mt6375_gauge_data *ddata)
 
 	for (i = 0; i < 3; i++) {
 		ret = regmap_read(ddata->regmap, MT6375_REG_FGADC_CON2, &val);
-		if (ret)
+		if (ret) {
+			mt6375_gauge_unlatch(ddata);
 			return ret;
+		}
 		if (val & MT6375_FG_LATCHDATA_ST)
 			return 0;
 		usleep_range(50, 100);
 	}
+	mt6375_gauge_unlatch(ddata);
 	return -ETIMEDOUT;
 }
 
@@ -274,7 +280,7 @@ static int mt6375_gauge_read_charge(struct mt6375_gauge_data *ddata, s64 *uah)
 	if (mag == 0)
 		lsb = 0;
 	else if (raw & BIT(31))
-		lsb = -(s64)(GENMASK(30, 0) - mag);	/* discharging */
+		lsb = -(s64)mag;			/* discharging */
 	else
 		lsb = mag;				/* charging */
 
@@ -303,10 +309,8 @@ static int mt6375_gauge_get_current(struct mt6375_gauge_data *ddata, int *uA)
 	if (ret)
 		return ret;
 
-	/* Values above 0x7fff count down from 0xffff while discharging */
-	raw = buf[0] | buf[1] << 8;
-	if (raw > S16_MAX)
-		raw -= U16_MAX;
+	/* Two's-complement 16-bit value: negative while discharging */
+	raw = (s16)(buf[0] | buf[1] << 8);
 
 	*uA = div_s64((s64)raw * MT6375_FGADC_CUR_LSB_NA *
 		      MT6375_GAUGE_DEFAULT_SHUNT_UOHM, 1000 * ddata->shunt_uohm);
@@ -400,6 +404,9 @@ static int mt6375_gauge_get_property(struct power_supply *psy,
 	struct power_supply_battery_info *info = ddata->info;
 	s64 charge_uah;
 	int ret;
+
+	if (!info)
+		return -ENODATA;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -540,7 +547,11 @@ static void mt6375_gauge_remove(struct platform_device *pdev)
 
 	if (ddata->chg_psy)
 		power_supply_put(ddata->chg_psy);
-	power_supply_put_battery_info(ddata->psy, ddata->info);
+	/*
+	 * Battery info is devm-allocated on ddata->psy's device and is released
+	 * automatically when devm_power_supply_register() unregisters it, after
+	 * the supply is gone.
+	 */
 }
 
 static const struct of_device_id mt6375_gauge_of_match[] = {

@@ -270,6 +270,8 @@ static int nfg1000_get_voltage_uv(struct nfg1000_data *ddata, int *uv)
 		return ret;
 	if (*uv <= 0)
 		return -ERANGE;
+	/* IIO reports millivolts; power_supply expects microvolts */
+	*uv *= 1000;
 	return 0;
 }
 
@@ -403,6 +405,9 @@ static int nfg1000_get_property(struct power_supply *psy,
 	struct nfg1000_data *ddata = power_supply_get_drvdata(psy);
 	struct power_supply_battery_info *info = ddata->info;
 	int ret, tmp;
+
+	if (!info)
+		return -ENODATA;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
@@ -642,12 +647,15 @@ static void nfg1000_remove(struct i2c_client *client)
 
 	if (ddata->chg_psy)
 		power_supply_put(ddata->chg_psy);
-	if (ddata->info)
-		power_supply_put_battery_info(ddata->psy, ddata->info);
+	/*
+	 * Battery info is devm-allocated on ddata->psy's device and is released
+	 * automatically when devm_power_supply_register() unregisters it, after
+	 * the supply is gone.
+	 */
 }
 
 static const struct of_device_id nfg1000_of_match[] = {
-	{ .compatible = "HXZY,nfg1000" },
+	{ .compatible = "hxzy,nfg1000" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, nfg1000_of_match);

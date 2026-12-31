@@ -437,6 +437,8 @@ static int mt6375_chg_read_iio(struct mt6375_chg_data *ddata,
 		return ret;
 	if (*val < 0)
 		return -ERANGE;
+	/* IIO reports millivolts/milliamps; power_supply expects uV/uA */
+	*val *= 1000;
 	return 0;
 }
 
@@ -864,9 +866,11 @@ static int mt6375_chg_init_otg_regulator(struct mt6375_chg_data *ddata)
 
 /*
  * Set up the battery temperature zones: no charging outside the operating
- * range, reduced charging between it and the alert range (with the reduced
- * limits the battery describes; no charging if it describes no current) and
- * the normal limits inside the alert range. Either range alone works too.
+ * range, reduced charging between it and the alert range (using the limits
+ * the battery describes, falling back to the normal limits when the optional
+ * alert properties are absent; an explicitly zero current stops charging in
+ * that zone) and the normal limits inside the alert range. Either range alone
+ * works too.
  */
 static void mt6375_chg_init_temp_zones(struct mt6375_chg_data *ddata,
 				       struct power_supply_battery_info *info)
@@ -896,13 +900,15 @@ static void mt6375_chg_init_temp_zones(struct mt6375_chg_data *ddata,
 		return;
 	}
 
-	cool->ichg_ua = min(max(info->alert_low_temp_charge_current_ua, 0),
-			    ddata->max_ichg_ua);
+	cool->ichg_ua = info->alert_low_temp_charge_current_ua >= 0 ?
+			min(info->alert_low_temp_charge_current_ua,
+			    ddata->max_ichg_ua) : normal->ichg_ua;
 	cool->cv_uv = clamp(info->alert_low_temp_charge_voltage_uv > 0 ?
 			    info->alert_low_temp_charge_voltage_uv : normal->cv_uv,
 			    MT6375_CV_MIN_UV, ddata->max_cv_uv);
-	warm->ichg_ua = min(max(info->alert_high_temp_charge_current_ua, 0),
-			    ddata->max_ichg_ua);
+	warm->ichg_ua = info->alert_high_temp_charge_current_ua >= 0 ?
+			 min(info->alert_high_temp_charge_current_ua,
+			     ddata->max_ichg_ua) : normal->ichg_ua;
 	warm->cv_uv = clamp(info->alert_high_temp_charge_voltage_uv > 0 ?
 			    info->alert_high_temp_charge_voltage_uv : normal->cv_uv,
 			    MT6375_CV_MIN_UV, ddata->max_cv_uv);
@@ -1121,7 +1127,8 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 	new_stop = !temp_ok || ddata->limit_hold ||
 		   (ddata->temp_zones &&
 		    (ddata->zone == MT6375_ZONE_COLD ||
-		     ddata->zone == MT6375_ZONE_HOT));
+		     ddata->zone == MT6375_ZONE_HOT ||
+		     !ddata->limits[ddata->zone].ichg_ua));
 	changed = new_stop != ddata->stop || zone_changed ||
 		  (!new_stop && !ddata->charging) || ddata->reapply;
 
@@ -1150,6 +1157,10 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 		if (ret) {
 			dev_err(ddata->dev,
 				"Failed to program charger state: %d\n", ret);
+			ddata->reapply = true;
+			if (ddata->charging &&
+			    !mt6375_chg_field_set(ddata, F_CHG_EN, 0))
+				ddata->charging = false;
 		} else {
 			ddata->stop = new_stop;
 			ddata->reapply = false;
@@ -1273,9 +1284,6 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 		return ret;
 
 	INIT_DELAYED_WORK(&ddata->temp_work, mt6375_chg_temp_work);
-	ret = devm_add_action_or_reset(dev, mt6375_chg_temp_work_cancel, ddata);
-	if (ret)
-		return ret;
 
 	cfg.drv_data = ddata;
 	cfg.fwnode = dev_fwnode(dev);
@@ -1286,6 +1294,14 @@ static int mt6375_chg_probe(struct platform_device *pdev)
 	if (IS_ERR(ddata->psy))
 		return dev_err_probe(dev, PTR_ERR(ddata->psy),
 				     "Failed to register power supply\n");
+
+	/*
+	 * Register the work cancellation after the power supply so devres LIFO
+	 * runs it before devm_power_supply_register() unregisters ddata->psy.
+	 */
+	ret = devm_add_action_or_reset(dev, mt6375_chg_temp_work_cancel, ddata);
+	if (ret)
+		return ret;
 
 	ret = mt6375_chg_apply_battery_info(ddata);
 	if (ret)

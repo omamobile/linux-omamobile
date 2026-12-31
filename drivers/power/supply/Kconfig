@@ -800,17 +800,18 @@ config BATTERY_MT6375
 	  will be called "mt6375-gauge".
 
 config BATTERY_NFG1000
-	tristate "HXZY NFG1000 fuel gauge stopgap driver"
+	tristate "HXZY NFG1000 fuel gauge driver"
 	depends on I2C
 	depends on IIO
 	help
-	  Say Y here to enable a stopgap fuel gauge driver for the HXZY
-	  NFG1000 found on the Moto Edge 2025 (oulu, MT6878). The NFG1000
-	  register map is not publicly documented, so this driver performs
-	  no I2C transfers to the gauge: it reports battery voltage from
-	  the MT6375 ADC, temperature from the MT6375 BATON NTC channel via
-	  a device-tree lookup table, and capacity from the monitored
-	  battery OCV table.
+	  Say Y here to enable the HXZY NFG1000 fuel gauge driver found on the
+	  Moto Edge 2025 (oulu, MT6878). The register map was recovered from the
+	  vendor driver; the driver performs read-only SMBus word reads for
+	  voltage, current, temperature, relative state of charge, capacities,
+	  state of health and cycle count. Battery pack temperature is read from
+	  the MT6375 BATON/VREF auxiliary ADC channels through a device-tree NTC
+	  lookup table, and the driver falls back to the MT6375 VBAT ADC and the
+	  monitored-battery OCV table when the gauge does not answer.
 
 	  This driver can also be built as a module. If so, the module
 	  will be called "nfg1000_battery".

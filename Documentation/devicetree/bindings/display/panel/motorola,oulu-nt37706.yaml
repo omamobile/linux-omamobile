@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: CSOT/Tianma NT37706 1220x2712 AMOLED DSI video mode panel
 
 maintainers:
-  - Omamobile maintainers <maintainers@omamobile.org>
+  - Robert Z <robertzas@gmail.com>
 
 description:
   CSOT or Tianma NT37706 6.67 inch 1220x2712 AMOLED panel used on the

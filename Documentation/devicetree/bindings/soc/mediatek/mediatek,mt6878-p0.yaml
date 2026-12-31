@@ -7,15 +7,23 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6878 stock bootloader compatibility nodes
 
 maintainers:
-  - Omamobile oulu port <maintainers@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description: |
   Stock MT6878 bootloader/DTBO ABI nodes consumed by Motorola LK or by
   legacy MediaTek firmware before the corresponding mainline drivers bind.
   They are placeholders matching the live-validated factory DTB layout; the
   memory tables and magic values are interpreted by LK or vendor firmware,
-  not by upstream Linux drivers.  All emi/dbg nodes stay disabled in the
-  mainline board DTS.
+  not by upstream Linux drivers. The /soc emi and soc-dbg nodes stay disabled
+  in the mainline board DTS; the root dbg-error-flag node has no mainline
+  driver and is left enabled as the stock LK/debug error mask metadata.
+  The bare root debug-kinfo placeholder stays disabled and has no
+  compatible or properties.
+
+  The root apusys-rv@190e1000 node is LK's firmware-load trigger and
+  intentionally has no compatible property; LK looks it up by path. Its
+  buffer-size properties are documented here for completeness but the node
+  is not selected by a compatible string.
 
 properties:
   compatible:
@@ -49,6 +57,28 @@ properties:
   mediatek,error-flag:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Bit mask of debug error flags consumed by LK.
+
+  up-code-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: APU firmware code buffer size in the LK preload layout.
+
+  up-coredump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  ce-coredump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  regdump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  mdla-coredump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  mvpu-coredump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  mvpu-sec-coredump-buf-sz:
+    $ref: /schemas/types.yaml#/definitions/uint32
 
   scp-sram-size:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -93,6 +123,18 @@ examples:
         dbg-error-flag {
             compatible = "mediatek,dbg-error-flag";
             mediatek,error-flag = <0x4f>;
+        };
+
+        /* LK firmware-load trigger, matched by path and has no compatible */
+        apusys-rv@190e1000 {
+            reg = <0x0 0x190e1000 0x0 0x1000>;
+            up-code-buf-sz = <0x100000>;
+            up-coredump-buf-sz = <0x160000>;
+            ce-coredump-buf-sz = <0x10000>;
+            regdump-buf-sz = <0x10000>;
+            mdla-coredump-buf-sz = <0x0>;
+            mvpu-coredump-buf-sz = <0x0>;
+            mvpu-sec-coredump-buf-sz = <0x0>;
         };
     };
 ...

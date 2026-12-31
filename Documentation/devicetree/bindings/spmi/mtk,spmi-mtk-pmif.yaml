@@ -15,6 +15,19 @@ description: |+
 
 allOf:
   - $ref: spmi.yaml
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-spmi
+    then:
+      required:
+        - interrupts
+        - interrupt-names
+    else:
+      required:
+        - clocks
+        - clock-names
 
 properties:
   compatible:
@@ -42,9 +55,9 @@ properties:
     minItems: 3
     maxItems: 3
     description:
-      Optional on MT6878, where the bootloader leaves the PMIF clocks
-      running and the downstream DTS describes none. When present all three
-      clocks must be provided.
+      Required on all controllers except MT6878, where the bootloader leaves
+      the PMIF clocks running and the downstream DTS describes none. When
+      present all three clocks must be provided.
 
   clock-names:
     items:
@@ -81,6 +94,12 @@ required:
   - compatible
   - reg
   - reg-names
+
+dependencies:
+  clocks: [ clock-names ]
+  clock-names: [ clocks ]
+  interrupts: [ interrupt-names ]
+  interrupt-names: [ interrupts ]
 
 unevaluatedProperties: false
 

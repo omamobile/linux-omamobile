@@ -19,6 +19,7 @@ properties:
     const: mediatek,mt6878-camsv
 
   reg:
+    minItems: 5
     maxItems: 5
 
   reg-names:
@@ -30,6 +31,7 @@ properties:
       - const: camsys
 
   interrupts:
+    minItems: 3
     maxItems: 3
 
   interrupt-names:
@@ -43,9 +45,21 @@ properties:
 
   clocks:
     minItems: 8
+    maxItems: 8
 
   clock-names:
     minItems: 8
+    maxItems: 8
+    items:
+      enum:
+        - cam
+        - larb
+        - camsv-top
+        - gals0
+        - gals1
+        - camsv
+        - top-cam
+        - top-camtm
 
   mediatek,camsv-id:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -107,8 +121,8 @@ examples:
         power-domains = <&scpsys 10>;
         clocks = <&camsys 0>, <&camsys 1>, <&camsys 2>, <&camsys 3>,
                  <&camsys 4>, <&camsys 5>, <&camsys 6>, <&camsys 7>;
-        clock-names = "camsys", "cam", "cam-0", "cam-1",
-                      "cam-2", "cam-3", "cam-4", "cam-5";
+        clock-names = "cam", "larb", "camsv-top", "gals0",
+                      "gals1", "camsv", "top-cam", "top-camtm";
         mediatek,camsv-id = <4>;
         mediatek,cammux-id = <0x20>;
     };

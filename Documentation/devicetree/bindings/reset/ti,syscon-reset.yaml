@@ -12,8 +12,7 @@ maintainers:
 
 description:
   A syscon-backed reset controller node describing reset assert/deassert
-  and optional status bits in a parent syscon register space. It is used
-  by MediaTek MT6878 UFS on the ufscfg-ao/ufscfg-pdn syscon nodes.
+  and optional status bits in a parent syscon register space.
 
 properties:
   compatible:
@@ -25,10 +24,6 @@ properties:
               - ti,k2l-pscrst
               - ti,k2hk-pscrst
           - const: ti,syscon-reset
-      - enum:
-          - ti,k2e-pscrst
-          - ti,k2l-pscrst
-          - ti,k2hk-pscrst
 
   '#reset-cells':
     const: 1

@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6878 MDLA v3.5 controller
 
 maintainers:
-  - Omamobile oulu port <maintainers@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description:
   MDLA v3.5 NPU core attached to the APU subsystem. The core is controlled by

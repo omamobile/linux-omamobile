@@ -22,6 +22,7 @@ properties:
       - mediatek,mt6878-seninf
 
   reg:
+    minItems: 2
     maxItems: 2
 
   reg-names:
@@ -37,9 +38,21 @@ properties:
 
   clocks:
     minItems: 8
+    maxItems: 8
 
   clock-names:
     minItems: 8
+    maxItems: 8
+    items:
+      enum:
+        - cam-seninf
+        - cam-cam
+        - cam-camtg
+        - seninf0
+        - seninf1
+        - seninf2
+        - seninf3
+        - camtm
 
   assigned-clocks: true
   assigned-clock-parents: true
@@ -66,12 +79,49 @@ properties:
   hs-trail-parameter:
     $ref: /schemas/types.yaml#/definitions/uint32
 
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: CSI port graph link to the attached camera sensor.
+
   nvmem-cells:
     maxItems: 1
 
   nvmem-cell-names:
     items:
       - const: rg_csi
+
+patternProperties:
+  "^seninf-csi-port-[0-3]$":
+    type: object
+    additionalProperties: false
+
+    properties:
+      compatible:
+        const: mediatek,mt6878-seninf
+
+      csi-port:
+        $ref: /schemas/types.yaml#/definitions/string
+        enum: ["0", "1", "2", "3"]
+
+      cphy-settle-delay-dt:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      dphy-settle-delay-dt:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      settle-delay-ck:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      hs-trail-parameter:
+        $ref: /schemas/types.yaml#/definitions/uint32
+
+      port:
+        $ref: /schemas/graph.yaml#/properties/port
+
+    required:
+      - compatible
+      - csi-port
+      - port
 
 required:
   - compatible
@@ -85,8 +135,24 @@ allOf:
     then:
       required:
         - reg
+        - reg-names
+        - interrupts
+        - clocks
+        - clock-names
+        - power-domains
+    else:
+      required:
+        - csi-port
+        - port
+      properties:
+        reg: false
+        reg-names: false
+        interrupts: false
+        clocks: false
+        clock-names: false
+        power-domains: false
 
-additionalProperties: true
+additionalProperties: false
 
 examples:
   - |
@@ -98,5 +164,25 @@ examples:
         reg = <0x1a00e000 0x18000>, <0x11c80000 0x30000>;
         reg-names = "base", "ana-rx";
         interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_HIGH>;
+        power-domains = <&scpsys 13>, <&scpsys 3>;
+        clocks = <&camsys 0>, <&camsys 1>, <&camsys 2>,
+                 <&topckgen 34>, <&topckgen 35>, <&topckgen 36>,
+                 <&topckgen 37>, <&topckgen 61>;
+        clock-names = "cam-seninf", "cam-cam", "cam-camtg",
+                      "seninf0", "seninf1", "seninf2", "seninf3",
+                      "camtm";
 
+        seninf-csi-port-0 {
+            compatible = "mediatek,mt6878-seninf";
+            csi-port = "0";
+            status = "disabled";
+
+            port {
+                endpoint {
+                    remote-endpoint = <&sensor_out>;
+                    data-lanes = <1 2 3 4>;
+                };
+            };
+        };
     };
+...

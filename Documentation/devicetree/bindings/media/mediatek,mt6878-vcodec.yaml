@@ -26,17 +26,18 @@ properties:
     maxItems: 6
 
   reg-names:
-    oneOf:
-      - items:
-          - const: VDEC_BASE
-          - const: VDEC_SYS
-          - const: VDEC_VLD
-          - const: VDEC_MC
-          - const: VDEC_MV
-          - const: VDEC_MISC
-      - items:
-          - const: VENC_SYS
-          - const: VENC_C1_SYS
+    minItems: 2
+    maxItems: 6
+    items:
+      enum:
+        - VDEC_BASE
+        - VDEC_SYS
+        - VDEC_VLD
+        - VDEC_MC
+        - VDEC_MV
+        - VDEC_MISC
+        - VENC_SYS
+        - VENC_C1_SYS
 
   interrupts:
     maxItems: 1
@@ -48,6 +49,10 @@ properties:
   clock-names:
     minItems: 1
     maxItems: 4
+    items:
+      enum:
+        - CORE_MT_CG_VDEC0
+        - MT_CG_VENC0
 
   power-domains:
     maxItems: 1
@@ -91,6 +96,35 @@ required:
   - power-domains
   - iommus
   - mediatek,vcp
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: mediatek,mt6878-vcodec-dec
+    then:
+      properties:
+        reg:
+          minItems: 6
+          maxItems: 6
+        reg-names:
+          items:
+            - const: VDEC_BASE
+            - const: VDEC_SYS
+            - const: VDEC_VLD
+            - const: VDEC_MC
+            - const: VDEC_MV
+            - const: VDEC_MISC
+    else:
+      properties:
+        reg:
+          minItems: 2
+          maxItems: 2
+        reg-names:
+          items:
+            - const: VENC_SYS
+            - const: VENC_C1_SYS
 
 additionalProperties: false
 

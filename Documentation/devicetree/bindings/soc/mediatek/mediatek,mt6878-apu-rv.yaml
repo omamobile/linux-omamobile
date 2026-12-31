@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6878 APU RV33 controller / tinysys mailbox
 
 maintainers:
-  - Omamobile oulu port <maintainers@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description:
   The APU RV33 controller runs the LK-preloaded apusys.img firmware and

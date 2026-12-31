@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6878 APU tinysys rpmsg endpoints
 
 maintainers:
-  - Omamobile oulu port <maintainers@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description:
   Child nodes of the APU RV33 controller describing tinysys rpmsg endpoints.

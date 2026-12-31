@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: Semtech SX937x capacitive proximity/SAR sensor
 
 maintainers:
-  - Oulu Sensors Port <oulu-sensors@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description: |
   Semtech SX937x multi-phase capacitive proximity and SAR sensor.  The

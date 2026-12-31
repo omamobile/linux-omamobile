@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6373/MT6369 companion PMIC eFuse
 
 maintainers:
-  - Omamobile oulu port <maintainers@omamobile.invalid>
+  - Robert Z <robertzas@gmail.com>
 
 description:
   eFuse block inside the MT6369/MT6373 companion PMIC, reached through the

@@ -84,6 +84,8 @@ properties:
         - dma_ck
         - xhci_ck
         - frmcnt_ck
+    contains:
+      const: sys_ck
 
   phys:
     description:

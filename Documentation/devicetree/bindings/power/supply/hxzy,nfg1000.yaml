@@ -28,7 +28,7 @@ description: |
 
 properties:
   compatible:
-    const: HXZY,nfg1000
+    const: hxzy,nfg1000
 
   reg:
     maxItems: 1
@@ -104,7 +104,7 @@ examples:
         #size-cells = <0>;
 
         fuel-gauge@55 {
-          compatible = "HXZY,nfg1000";
+          compatible = "hxzy,nfg1000";
           reg = <0x55>;
           io-channels = <&mt6375_adc MT6375_ADC_BATON>,
                         <&mt6375_adc MT6375_ADC_VREF>,

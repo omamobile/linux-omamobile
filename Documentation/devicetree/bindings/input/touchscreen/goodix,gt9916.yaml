@@ -22,7 +22,7 @@ properties:
       - goodix,gt9895
       - goodix,gt9897
       - goodix,gt9916
-      - goodix,gt9916S
+      - goodix,gt9916s
 
   reg:
     maxItems: 1

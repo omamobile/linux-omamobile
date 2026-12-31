@@ -11,20 +11,17 @@ maintainers:
 
 description:
   DW9784 optical image stabilisation and autofocus controller at I2C7 0x2a
-  on the Motorola Edge 2025 (oulu) telephoto camera. The vendor compatible
-  and node name (mediatek,mot_tele_dw9784, camera-ois-tele@2a) are kept as
-  aliases. The driver boots the controller's factory-flashed DSP firmware,
-  centers the OIS servo and exposes the 12-bit AF target as
-  V4L2_CID_FOCUS_ABSOLUTE. It never erases or writes the controller's MTP
-  flash; the optional firmware-name property is kept for DT compatibility
-  and is not consumed.
+  on the Motorola Edge 2025 (oulu) telephoto camera. The driver boots the
+  controller's factory-flashed DSP firmware, centers the OIS servo and
+  exposes the 12-bit AF target as V4L2_CID_FOCUS_ABSOLUTE. It never erases
+  or writes the controller's MTP flash; the optional firmware-name property
+  is kept for DT compatibility and is not consumed.
 
 properties:
   compatible:
     enum:
       - mediatek,mot-tele-dw9784
       - dongwoon,dw9784
-      - mediatek,mot_tele_dw9784
 
   reg:
     maxItems: 1
@@ -61,7 +58,6 @@ allOf:
           contains:
             enum:
               - mediatek,mot-tele-dw9784
-              - mediatek,mot_tele_dw9784
     then:
       required:
         - rst-supply

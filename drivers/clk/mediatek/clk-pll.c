@@ -291,6 +291,8 @@ static int mtk_pll_prepare_setclr(struct clk_hw *hw)
 
 	writel(BIT(pll->data->pll_en_bit), pll->en_set_addr);
 
+	__mtk_pll_tuner_enable(pll);
+
 	/* Wait 20us after enable for the PLL to stabilize */
 	udelay(20);
 
@@ -300,6 +302,8 @@ static int mtk_pll_prepare_setclr(struct clk_hw *hw)
 static void mtk_pll_unprepare_setclr(struct clk_hw *hw)
 {
 	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
+
+	__mtk_pll_tuner_disable(pll);
 
 	writel(BIT(pll->data->pll_en_bit), pll->en_clr_addr);
 }

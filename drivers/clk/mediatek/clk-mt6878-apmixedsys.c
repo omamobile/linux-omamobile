@@ -76,7 +76,7 @@
 #define PLL_SETCLR(_id, _name, _flags, _pd_reg,			\
 		   _pd_shift, _tuner_reg, _tuner_en_reg,	\
 		   _tuner_en_bit, _pcw_reg, _pcw_shift,		\
-		   _pcwbits) {					\
+		   _pcwbits, _pcw_chg_reg, _pll_en_bit) {	\
 	.id = _id,						\
 	.name = _name,						\
 	.reg = 0,						\
@@ -95,6 +95,9 @@
 	.pcw_shift = _pcw_shift,				\
 	.pcwbits = _pcwbits,					\
 	.pcwibits = MT6878_INTEGER_BITS,			\
+	.pcw_chg_reg = _pcw_chg_reg,				\
+	.pll_en_bit = _pll_en_bit,				\
+	.ops = &mtk_pll_clr_set_ops,				\
 }
 
 /*
@@ -136,17 +139,20 @@ static const struct mtk_pll_data apmixed_plls[] = {
 		PLL_AO,
 		ARMPLL_LL_CON1, 24/*pd*/,
 		0, 0, 0/*tuner*/,
-		ARMPLL_LL_CON1, 0, 22/*pcw*/),
+		ARMPLL_LL_CON1, 0, 22/*pcw*/,
+		ARMPLL_LL_CON1, 9/*en*/),
 	PLL_SETCLR(CLK_APMIXED_ARMPLL_BL, "armpll-bl",
 		PLL_AO,
 		ARMPLL_BL_CON1, 24/*pd*/,
 		0, 0, 0/*tuner*/,
-		ARMPLL_BL_CON1, 0, 22/*pcw*/),
+		ARMPLL_BL_CON1, 0, 22/*pcw*/,
+		ARMPLL_BL_CON1, 8/*en*/),
 	PLL_SETCLR(CLK_APMIXED_CCIPLL, "ccipll",
 		PLL_AO,
 		CCIPLL_CON1, 24/*pd*/,
 		0, 0, 0/*tuner*/,
-		CCIPLL_CON1, 0, 22/*pcw*/),
+		CCIPLL_CON1, 0, 22/*pcw*/,
+		CCIPLL_CON1, 7/*en*/),
 	PLL_FENC(CLK_APMIXED_MAINPLL, "mainpll", MAINPLL_CON0/*base*/, FENC_STATUS_CON0,
 		6, PLL_AO, MAINPLL_CON1, 24/*pd*/, MAINPLL_CON1, 0, 22, 6/*en*/),
 	PLL_FENC(CLK_APMIXED_UNIVPLL, "univpll", UNIVPLL_CON0/*base*/, FENC_STATUS_CON0,
@@ -161,12 +167,14 @@ static const struct mtk_pll_data apmixed_plls[] = {
 		0,
 		APLL1_CON1, 24/*pd*/,
 		APLL1_TUNER_CON0, AP_PLL_CON3, 0/*tuner*/,
-		APLL1_CON2, 0, 32/*pcw*/),
+		APLL1_CON2, 0, 32/*pcw*/,
+		APLL1_CON1, 1/*en*/),
 	PLL_SETCLR(CLK_APMIXED_APLL2, "apll2",
 		0,
 		APLL2_CON1, 24/*pd*/,
 		APLL2_TUNER_CON0, AP_PLL_CON3, 1/*tuner*/,
-		APLL2_CON2, 0, 32/*pcw*/),
+		APLL2_CON2, 0, 32/*pcw*/,
+		APLL2_CON1, 0/*en*/),
 };
 
 static const struct mtk_pll_desc apmixed_desc = {

@@ -53,7 +53,7 @@
 	};
 };
 
-&pio {
+&oulu_pio {
 	uart0_pins: uart0-pins {
 		pins-tx-rx {
 			pinmux = <PINMUX_GPIO48__FUNC_UTXD0>,
@@ -66,4 +66,105 @@
 	pinctrl-names = "default";
 	pinctrl-0 = <&uart0_pins>;
 	status = "okay";
+};
+
+/*
+ * Verified oulu platform core hardware enabled in the minimal installable
+ * DTB: power controllers, PMIC/regulators/charging/thermal, UFS, USB gadget
+ * and keys.  Display, touch, GPU and optional subsystems stay disabled
+ * until their follow-up driver series are applied.
+ */
+&scpsys { status = "okay"; };
+&hwv { status = "okay"; };
+&hwv_spm { status = "okay"; };
+
+/* Keep the live-validated power-domain gate state. */
+&oulu_pmic_adc { status = "disabled"; };
+&spm {
+	power-domain@5 { status = "disabled"; }; /* SSUSB (LK-left-on) */
+	power-domain@9 { status = "disabled"; }; /* VEN0 (media gate) */
+	power-domain@19 { status = "disabled"; }; /* VDE0 (media gate) */
+	power-domain@20 { status = "disabled"; }; /* MM_PROC */
+};
+
+&oulu_pio {
+	oulu_periph_i2c5_pins: periph-i2c5-pins {
+		pins-i2c5 {
+			pinmux = <PINMUX_GPIO135__FUNC_SCL5>,
+				 <PINMUX_GPIO136__FUNC_SDA5>;
+		};
+	};
+
+	oulu_periph_i2c9_pins: periph-i2c9-pins {
+		pins-i2c9 {
+			pinmux = <PINMUX_GPIO143__FUNC_SCL9>,
+				 <PINMUX_GPIO144__FUNC_SDA9>;
+		};
+	};
+
+	oulu_periph_eint15_pins: periph-eint15-pins {
+		pins-eint15 {
+			pinmux = <PINMUX_GPIO15__FUNC_GPIO15>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+};
+
+&oulu_spmi { status = "okay"; };
+&mt6363 { status = "okay"; };
+&mt6363keys { status = "okay"; };
+&mt6369 { status = "okay"; };
+&mt6369_vusb { status = "okay"; };
+&mt6369_vant18 { regulator-always-on; };
+&mt6685_mfd { status = "okay"; };
+&mt6685_clkbuf { status = "okay"; };
+
+&oulu_i2c5 {
+	status = "okay";
+	clock-frequency = <1000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&oulu_periph_i2c5_pins>;
+};
+
+&mt6375 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&oulu_periph_eint15_pins>;
+};
+
+&oulu_i2c9 {
+	status = "okay";
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&oulu_periph_i2c9_pins>;
+};
+
+&nfg1000 { status = "okay"; };
+&{/thermal-zones/battery-thermal} { status = "okay"; };
+
+&ufscfgpdn_rst { status = "okay"; };
+&ufsphy { status = "okay"; };
+&ufshci { status = "okay"; };
+
+&ssusb {
+	status = "okay";
+	dr_mode = "peripheral";
+	/delete-property/ power-domains;
+	/delete-property/ vbus-supply;
+	/delete-property/ usb-role-switch;
+	/delete-property/ role-switch-default-mode;
+	/delete-property/ mediatek,syscon-wakeup;
+	/delete-property/ wakeup-source;
+	/delete-node/ port;
+};
+&usbphy { status = "okay"; };
+&oulu_u2port0 { status = "okay"; };
+&usb_host { status = "disabled"; };
+
+&{/gpio-keys} { status = "okay"; };
+&oulu_keypad { status = "okay"; };
+
+/ {
+#include "mt6878-oulu-dtbo-placeholders.dtsi"
 };

@@ -36,11 +36,10 @@ SND_SOC_DAILINK_DEFS(primary_codec,
 	DAILINK_COMP_ARRAY(COMP_EMPTY()));
 
 /*
- * Parked I2S speaker path (DL1 -> ETDM_OUT4/I2S4 -> dummy): the AFE I2S master
- * is verified but the Volla Plinius has no I2S smart-amp populated, so the real
- * speaker is driven through the mt6369 headphone output into the external
- * aw87xxx amplifiers. These links keep the ETDM back end exercisable with a
- * dummy codec until that work lands.
+ * Speaker path (DL1 -> ETDM_OUT4/I2S4 -> external amplifiers): on the
+ * Motorola Edge 2025 (oulu) ETDM_OUT4/I2S4 clocks two AW88261 smart
+ * amplifiers described in the mediatek,speaker-codec child node. Boards
+ * without that node keep the dummy codec the template uses.
  */
 SND_SOC_DAILINK_DEFS(speaker_playback,
 	DAILINK_COMP_ARRAY(COMP_CPU("DL1")),
@@ -78,29 +77,64 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt_afe);
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 	int phase, counter;
-	unsigned int monitor;
+	unsigned int monitor = 0;
 	int test_done_1, test_done_2;
 	int cycle_1, cycle_2;
 	int prev_cycle_1 = 0, prev_cycle_2 = 0;
 	int chosen_phase_1 = -1, chosen_phase_2 = -1;
-	bool calib_ok = true;
+	int chosen_cycle_1 = 0, chosen_cycle_2 = 0;
+	bool calib_ok = true, cal_enabled = false;
+	int cal_err = 0, ret, err;
 
-	pm_runtime_get_sync(afe->dev);
-	mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 1);
-	mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 0);
+	ret = pm_runtime_resume_and_get(afe->dev);
+	if (ret)
+		return dev_err_probe(afe->dev, ret,
+				     "failed to resume AFE for MTKAIF calibration\n");
+
+	ret = mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 1);
+	if (ret)
+		goto err_pm;
+	ret = mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 0);
+	if (ret)
+		goto err_gpio_ul;
 
 	mt6369_mtkaif_calibration_enable(cmpnt_codec);
+	cal_enabled = true;
 
 	/* enable the MTKAIF RX fifo (protocol 2) */
-	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0xff, 0xb8);
-	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0xff, 0xb9);
+	ret = regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				 0xff, 0xb8);
+	if (ret) {
+		cal_err = ret;
+		calib_ok = false;
+		goto teardown;
+	}
+	ret = regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				 0xff, 0xb9);
+	if (ret) {
+		cal_err = ret;
+		calib_ok = false;
+		goto teardown;
+	}
 	/* set test type to synchronizer pulse */
-	regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG, 0xffff, 0x4);
+	ret = regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+				 0xffff, 0x4);
+	if (ret) {
+		cal_err = ret;
+		calib_ok = false;
+		goto teardown;
+	}
 
 	for (phase = 0; phase <= 42 && calib_ok; phase++) {
 		mt6369_set_mtkaif_calibration_phase(cmpnt_codec,
 						    phase, phase, phase);
-		regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG, 0x1, 0x1);
+		ret = regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+					 0x1, 0x1);
+		if (ret) {
+			cal_err = ret;
+			calib_ok = false;
+			break;
+		}
 
 		test_done_1 = 0;
 		test_done_2 = 0;
@@ -108,8 +142,16 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 		cycle_2 = -1;
 		counter = 0;
 		while (test_done_1 == 0 || test_done_2 == 0) {
-			regmap_read(afe_priv->topckgen, CKSYS_AUD_TOP_MON,
-				    &monitor);
+			ret = regmap_read(afe_priv->topckgen, CKSYS_AUD_TOP_MON,
+					  &monitor);
+			if (ret) {
+				dev_err(afe->dev,
+					"%s(), calibration monitor read failed: %d\n",
+					__func__, ret);
+				cal_err = ret;
+				calib_ok = false;
+				break;
+			}
 			test_done_1 = (monitor >> 28) & 0x1;
 			test_done_2 = (monitor >> 29) & 0x1;
 			if (test_done_1)
@@ -120,63 +162,118 @@ static int mt6878_mt6369_mtkaif_calibration(struct snd_soc_pcm_runtime *rtd)
 				dev_err(afe->dev,
 					"%s(), calibration timeout, monitor 0x%x\n",
 					__func__, monitor);
+				cal_err = -ETIMEDOUT;
 				calib_ok = false;
 				break;
 			}
 		}
+		if (!calib_ok)
+			break;
 
 		if (phase == 0) {
 			prev_cycle_1 = cycle_1;
 			prev_cycle_2 = cycle_2;
 		}
-		if (cycle_1 != prev_cycle_1 && chosen_phase_1 < 0)
+		if (cycle_1 != prev_cycle_1 && chosen_phase_1 < 0) {
 			chosen_phase_1 = phase - 1;
-		if (cycle_2 != prev_cycle_2 && chosen_phase_2 < 0)
+			chosen_cycle_1 = prev_cycle_1;
+		}
+		if (cycle_2 != prev_cycle_2 && chosen_phase_2 < 0) {
 			chosen_phase_2 = phase - 1;
+			chosen_cycle_2 = prev_cycle_2;
+		}
 
-		regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG, 0x1, 0x0);
+		ret = regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+					 0x1, 0x0);
+		if (ret) {
+			cal_err = ret;
+			calib_ok = false;
+			break;
+		}
 
 		if (chosen_phase_1 >= 0 && chosen_phase_2 >= 0)
 			break;
 	}
 
-	if (chosen_phase_1 < 0)
-		chosen_phase_1 = 0;
-	if (chosen_phase_2 < 0)
-		chosen_phase_2 = 0;
+	if (calib_ok && (chosen_phase_1 < 0 || chosen_phase_2 < 0)) {
+		dev_err(afe->dev, "%s(), no lock edge found (phase %d/%d)\n",
+			__func__, chosen_phase_1, chosen_phase_2);
+		cal_err = -ETIMEDOUT;
+		calib_ok = false;
+	}
 
-	/*
-	 * Keep the per-MISO lock phases so the uplink bring-up can program the
-	 * matching RX sampling delay (the two lines may lock at different
-	 * phases; the earlier one is delayed to realign them).
-	 */
-	afe_priv->mtkaif_phase_cycle[0] = chosen_phase_1;
-	afe_priv->mtkaif_phase_cycle[1] = chosen_phase_2;
+	if (calib_ok) {
+		/*
+		 * Keep the measured per-MISO monitor cycle counts (same
+		 * semantics as the MT8183/MT8186/MT8188/MT8195 siblings) so
+		 * the uplink bring-up can program the matching RX sampling
+		 * delay; the lock phases are only the codec delay settings.
+		 */
+		afe_priv->mtkaif_phase_cycle[0] = chosen_cycle_1;
+		afe_priv->mtkaif_phase_cycle[1] = chosen_cycle_2;
 
-	mt6369_set_mtkaif_calibration_phase(cmpnt_codec,
-					    chosen_phase_1, chosen_phase_2, 0);
+		mt6369_set_mtkaif_calibration_phase(cmpnt_codec,
+						    chosen_phase_1,
+						    chosen_phase_2, 0);
+	}
 
+	ret = calib_ok ? 0 : cal_err;
+
+teardown:
+	err = regmap_update_bits(afe_priv->topckgen, CKSYS_AUD_TOP_CFG,
+				 0x1, 0x0);
+	if (err && !ret)
+		ret = err;
 	/* disable the RX fifo */
-	regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0xff, 0xb8);
-	mt6369_mtkaif_calibration_disable(cmpnt_codec);
+	err = regmap_update_bits(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				 0xff, 0xb8);
+	if (err && !ret)
+		ret = err;
 
-	/*
-	 * The codec calibration teardown leaves the MTKAIF calibration-mode
-	 * bits set in MTKAIF_CAL_CON, but the stock codec runs normal playback
-	 * with those bits cleared (the register reads 0 during stock earpiece
-	 * playback). Leaving them set keeps the RX interface in calibration
-	 * mode, so clear them here once calibration has finished.
-	 */
-	snd_soc_component_update_bits(cmpnt_codec, MT6369_AUD_TOP_CKPDN_CON0,
-				      0x66, 0x00);
+	if (cal_enabled) {
+		mt6369_mtkaif_calibration_disable(cmpnt_codec);
 
-	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
-	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
+		/*
+		 * The codec calibration teardown leaves the MTKAIF calibration
+		 * mode bits set in MTKAIF_CAL_CON, but the stock codec runs
+		 * normal playback with those bits cleared (the register reads 0
+		 * during stock earpiece playback). Leaving them set keeps the
+		 * RX interface in calibration mode, so clear them here once
+		 * calibration has finished.
+		 */
+		err = snd_soc_component_update_bits(cmpnt_codec,
+						    MT6369_AUD_TOP_CKPDN_CON0,
+						    0x66, 0x00);
+		if (err && !ret)
+			ret = err;
+	}
+
+	err = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+	if (err && !ret)
+		ret = err;
+	err = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
+	if (err && !ret)
+		ret = err;
+
 	pm_runtime_put(afe->dev);
 
-	dev_info(afe->dev, "%s(), chosen phase %d/%d\n",
-		 __func__, chosen_phase_1, chosen_phase_2);
-	return 0;
+	if (ret)
+		dev_err(afe->dev,
+			"%s(), calibration failed: %d (phase %d/%d cycle %d/%d)\n",
+			__func__, ret, chosen_phase_1, chosen_phase_2,
+			chosen_cycle_1, chosen_cycle_2);
+	else
+		dev_info(afe->dev,
+			 "%s(), chosen phase %d/%d cycle %d/%d\n",
+			 __func__, chosen_phase_1, chosen_phase_2,
+			 chosen_cycle_1, chosen_cycle_2);
+	return ret;
+
+err_gpio_ul:
+	mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+err_pm:
+	pm_runtime_put(afe->dev);
+	return ret;
 }
 
 static int mt6878_mt6369_init(struct snd_soc_pcm_runtime *rtd)
@@ -193,6 +290,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 			    SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
+		.dpcm_merged_rate = 1,
 		SND_SOC_DAILINK_REG(playback_0),
 	},
 	{
@@ -213,6 +311,7 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 			    SND_SOC_DPCM_TRIGGER_PRE},
 		.dynamic = 1,
 		.playback_only = 1,
+		.dpcm_merged_rate = 1,
 		SND_SOC_DAILINK_REG(speaker_playback),
 	},
 	{
@@ -249,13 +348,11 @@ static struct snd_soc_dai_link mt6878_mt6369_dai_links[] = {
 };
 
 /*
- * External analog boost amplifiers (aw87565) on the mt6369 LINEOUT output.
- * They carry no DAI, so they are attached as auxiliary components. On the
- * Volla Plinius the two amps drive two different transducers: "Spk L" (@0x58)
- * is the top earpiece/receiver, "Spk R" (@0x5b) is the bottom loudspeaker.
- * They are wired to two separate codec output pins so the earpiece and the
- * loudspeaker can be enabled independently ("Receiver Switch" / "Speaker
- * Switch"); each amp powers up with its output.
+ * Optional auxiliary amplifier components described by a mediatek,speaker-amps
+ * phandle list. Boards whose amplifiers carry no DAI (e.g. analog I2C amps
+ * driven from the codec outputs) can describe them here; oulu's AW88261
+ * amplifiers sit on the I2SOUT4 DAI and are attached through
+ * mediatek,speaker-codec instead. Each auxiliary amp powers up with its output.
  */
 static struct snd_soc_aux_dev mt6878_mt6369_spk_amps[2];
 

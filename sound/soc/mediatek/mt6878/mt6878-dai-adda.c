@@ -16,6 +16,7 @@
  * The uplink (capture), MTKAIF calibration and sidetone paths are added later.
  */
 
+#include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
@@ -45,61 +46,88 @@ enum {
 #define MTKAIF_PAD_VAL		0x000000b9
 
 /* downlink SRC2_CON0 rate word (rate field pre-positioned, RE from the .ko) */
-static unsigned int mtk_adda_dl_rate_transform(struct mtk_base_afe *afe,
-					       unsigned int rate)
+static int mtk_adda_dl_rate_transform(struct mtk_base_afe *afe,
+				      unsigned int rate, u32 *val)
 {
 	switch (rate) {
 	case 8000:
-		return 0x000c1820;
+		*val = 0x000c1820;
+		break;
 	case 11025:
-		return 0x010c1800;
+		*val = 0x010c1800;
+		break;
 	case 12000:
-		return 0x020c1800;
+		*val = 0x020c1800;
+		break;
 	case 16000:
-		return 0x040c1820;
+		*val = 0x040c1820;
+		break;
 	case 22050:
-		return 0x050c1800;
+		*val = 0x050c1800;
+		break;
 	case 24000:
-		return 0x060c1800;
+		*val = 0x060c1800;
+		break;
 	case 32000:
-		return 0x080c1800;
+		*val = 0x080c1800;
+		break;
 	case 44100:
-		return 0x090c1800;
+		*val = 0x090c1800;
+		break;
 	case 48000:
-		return 0x0a0c1800;
+		*val = 0x0a0c1800;
+		break;
+	case 88200:
+		*val = 0x0d0c1800;
+		break;
 	case 96000:
-		return 0x0e0c1800;
+		*val = 0x0e0c1800;
+		break;
+	case 176400:
+		*val = 0x110c1800;
+		break;
 	case 192000:
-		return 0x120c1800;
+		*val = 0x120c1800;
+		break;
 	default:
-		dev_info(afe->dev, "%s(), rate %d invalid, use 48kHz!!!\n",
-			 __func__, rate);
-		return 0x0a0c1800;
+		dev_err(afe->dev, "%s(), rate %u unsupported\n",
+			__func__, rate);
+		return -EINVAL;
 	}
+
+	return 0;
 }
 
 /* uplink SRC_CON0 rate word (RE from the stock capture ftrace) */
-static unsigned int mtk_adda_ul_rate_transform(struct mtk_base_afe *afe,
-					       unsigned int rate)
+static int mtk_adda_ul_rate_transform(struct mtk_base_afe *afe,
+				      unsigned int rate, u32 *val)
 {
 	switch (rate) {
 	case 8000:
-		return 0x00080400;
+		*val = 0x00080400;
+		break;
 	case 16000:
-		return 0x00040400;
+		*val = 0x00040400;
+		break;
 	case 32000:
-		return 0x00020400;
+		*val = 0x00020400;
+		break;
 	case 48000:
-		return 0x00060400;
+		*val = 0x00060400;
+		break;
 	case 96000:
-		return 0x000e0400;
+		*val = 0x000e0400;
+		break;
 	case 192000:
-		return 0x00160400;
+		*val = 0x00160400;
+		break;
 	default:
-		dev_info(afe->dev, "%s(), rate %d invalid, use 48kHz!!!\n",
-			 __func__, rate);
-		return 0x00060400;
+		dev_err(afe->dev, "%s(), rate %u unsupported\n",
+			__func__, rate);
+		return -EINVAL;
 	}
+
+	return 0;
 }
 
 /* connection-matrix mixers: route the DL0 memif into the ADDA downlink */
@@ -128,33 +156,167 @@ static const struct snd_kcontrol_new mtk_adda_vul9_ch2_mix[] = {
 				    I_ADDA_UL_CH2, 1, 0),
 };
 
+/*
+ * The MTKAIF link configuration (CFG0/CFG1 enable and the RX pad config) is
+ * shared between playback and capture. Track users so stopping one stream in
+ * full duplex does not tear the link down for the other, and disable it when
+ * the last stream stops.
+ */
+static int mtk_adda_mtkaif_get(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *priv = afe->platform_priv;
+	int ret = 0;
+
+	guard(mutex)(&priv->mtkaif_lock);
+	if (priv->mtkaif_refs++ == 0) {
+		ret = regmap_write(afe->regmap, AFE_MTKAIF0_CFG0,
+				   AFE_MTKAIF_CFG0_CFG);
+		if (!ret)
+			ret = regmap_write(afe->regmap, AFE_MTKAIF1_CFG0,
+					   AFE_MTKAIF_CFG0_CFG);
+		if (!ret)
+			ret = regmap_write(afe->regmap, AFE_MTKAIF0_CFG0,
+					   AFE_MTKAIF_CFG0_EN);
+		if (!ret)
+			ret = regmap_write(afe->regmap, AFE_MTKAIF1_CFG0,
+					   AFE_MTKAIF_CFG0_EN);
+		if (ret)
+			priv->mtkaif_refs--;
+	}
+
+	return ret;
+}
+
+static void mtk_adda_mtkaif_put(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *priv = afe->platform_priv;
+
+	guard(mutex)(&priv->mtkaif_lock);
+	if (WARN_ON_ONCE(priv->mtkaif_refs <= 0))
+		return;
+	if (--priv->mtkaif_refs)
+		return;
+
+	regmap_write(afe->regmap, AFE_MTKAIF0_CFG0, 0);
+	regmap_write(afe->regmap, AFE_MTKAIF1_CFG0, 0);
+	regmap_write(afe->regmap, AFE_MTKAIF0_RX_CFG2, 0);
+	regmap_write(afe->regmap, AFE_MTKAIF1_RX_CFG2, 0);
+	regmap_write(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, 0);
+}
+
+static struct mtk_afe_adda_priv *mtk_adda_dai_priv(struct mtk_base_afe *afe)
+{
+	struct mt6878_afe_private *afe_priv = afe->platform_priv;
+
+	return afe_priv->dai_priv[MT6878_DAI_ADDA];
+}
+
+/*
+ * The ADDA interface clock bits in AFE_ADDA_UL_DL_CON0 are shared by the
+ * playback and capture stages: refcount them and clear the clock only when
+ * the last DAPM user powers down.
+ */
+static int mtk_adda_ul_dl_clk_get(struct mtk_base_afe *afe)
+{
+	struct mtk_afe_adda_priv *priv = mtk_adda_dai_priv(afe);
+	int ret = 0;
+
+	guard(mutex)(&priv->lock);
+	if (priv->ul_dl_clk_refs++ == 0) {
+		ret = regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+					 AFE_ADDA_UL_DL_CON0_CLK_MASK,
+					 AFE_ADDA_UL_DL_CON0_CLK_VAL);
+		if (ret)
+			priv->ul_dl_clk_refs--;
+	}
+
+	return ret;
+}
+
+static void mtk_adda_ul_dl_clk_put(struct mtk_base_afe *afe)
+{
+	struct mtk_afe_adda_priv *priv = mtk_adda_dai_priv(afe);
+
+	guard(mutex)(&priv->lock);
+	if (WARN_ON_ONCE(priv->ul_dl_clk_refs <= 0))
+		return;
+	if (--priv->ul_dl_clk_refs)
+		return;
+
+	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+			   AFE_ADDA_UL_DL_CON0_CLK_MASK, 0);
+}
+
+/* Capture-only streams enable the downlink SRC to clock the shared ADDA block;
+ * clear it on capture teardown unless a playback stream now owns it.
+ */
+static void mtk_adda_capture_dl_src_put(struct mtk_base_afe *afe)
+{
+	struct mtk_afe_adda_priv *priv = mtk_adda_dai_priv(afe);
+
+	guard(mutex)(&priv->lock);
+	if (!priv->dl_src_capture_on)
+		return;
+	priv->dl_src_capture_on = false;
+	if (!priv->dl_playback_on)
+		regmap_update_bits(afe->regmap, AFE_ADDA_DL_SRC2_CON0,
+				   BIT(AFE_ADDA_DL_SRC2_CON0_SRC_ON_SFT) | BIT(0),
+				   0);
+}
+
 static int mtk_adda_dl_event(struct snd_soc_dapm_widget *w,
 			     struct snd_kcontrol *kcontrol,
 			     int event)
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	struct mtk_afe_adda_priv *priv = mtk_adda_dai_priv(afe);
+	int ret = 0;
 
 	dev_dbg(afe->dev, "%s(), name %s, event 0x%x\n",
 		__func__, w->name, event);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		ret = mtk_adda_ul_dl_clk_get(afe);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+					 AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON,
+					 AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON);
+		if (ret)
+			goto err_clk;
 		/* mux the MTKAIF downlink data line to the audio function */
-		mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 0);
+		ret = mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 0);
+		if (ret) {
+			regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+					   AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON, 0);
+			goto err_clk;
+		}
+		mutex_lock(&priv->lock);
+		priv->dl_playback_on = true;
+		mutex_unlock(&priv->lock);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		/* drop the downlink AFE-on, then drain before releasing pins */
 		regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
 				   AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON, 0);
 		usleep_range(125, 150);
-		mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
+		ret = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 0);
+		mutex_lock(&priv->lock);
+		priv->dl_playback_on = false;
+		mutex_unlock(&priv->lock);
+		mtk_adda_ul_dl_clk_put(afe);
 		break;
 	default:
 		break;
 	}
 
-	return 0;
+	return ret;
+
+err_clk:
+	mtk_adda_ul_dl_clk_put(afe);
+	return ret;
 }
 
 /* Configure the MTKAIF RX pad that carries the samples to/from the MT6369
@@ -166,6 +328,7 @@ static int mtk_adda_mtkaif_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
@@ -175,12 +338,16 @@ static int mtk_adda_mtkaif_event(struct snd_soc_dapm_widget *w,
 		 * too; for a playback-only stream it must be done here or the
 		 * MT6369 never receives the downlink data (silent output).
 		 */
-		regmap_write(afe->regmap, AFE_MTKAIF0_CFG0, AFE_MTKAIF_CFG0_CFG);
-		regmap_write(afe->regmap, AFE_MTKAIF1_CFG0, AFE_MTKAIF_CFG0_CFG);
-		regmap_write(afe->regmap, AFE_MTKAIF0_CFG0, AFE_MTKAIF_CFG0_EN);
-		regmap_write(afe->regmap, AFE_MTKAIF1_CFG0, AFE_MTKAIF_CFG0_EN);
-
-		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0, MTKAIF_PAD_VAL);
+		ret = mtk_adda_mtkaif_get(afe);
+		if (ret)
+			return ret;
+		ret = regmap_write(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+				   MTKAIF_PAD_VAL);
+		if (ret)
+			mtk_adda_mtkaif_put(afe);
+		return ret;
+	case SND_SOC_DAPM_POST_PMD:
+		mtk_adda_mtkaif_put(afe);
 		break;
 	default:
 		break;
@@ -195,25 +362,54 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
+	int ret = 0;
 
 	dev_dbg(afe->dev, "%s(), name %s, event 0x%x\n",
 		__func__, w->name, event);
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		ret = mtk_adda_ul_dl_clk_get(afe);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+					 AFE_ADDA_UL_DL_CON0_UL_CFG,
+					 AFE_ADDA_UL_DL_CON0_UL_CFG);
+		if (!ret)
+			ret = regmap_update_bits(afe->regmap,
+						 AFE_ADDA_UL_DL_CON0,
+						 AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON,
+						 AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON);
+		if (ret)
+			goto err_ul;
 		/* mux the MTKAIF uplink data lines to the audio function */
-		mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 1);
+		ret = mt6878_afe_gpio_request(afe, true, MT6878_DAI_ADDA, 1);
+		if (ret)
+			goto err_ul;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		/* drop the uplink AFE-on/config before releasing the pins */
+		regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+				   AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON |
+				   AFE_ADDA_UL_DL_CON0_UL_CFG, 0);
 		/* let the uplink SRC drain before the pins are released */
 		usleep_range(125, 150);
-		mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+		mtk_adda_capture_dl_src_put(afe);
+		ret = mt6878_afe_gpio_request(afe, false, MT6878_DAI_ADDA, 1);
+		mtk_adda_ul_dl_clk_put(afe);
 		break;
 	default:
 		break;
 	}
 
-	return 0;
+	return ret;
+
+err_ul:
+	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
+			   AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON |
+			   AFE_ADDA_UL_DL_CON0_UL_CFG, 0);
+	mtk_adda_ul_dl_clk_put(afe);
+	return ret;
 }
 
 /*
@@ -230,33 +426,50 @@ static int mtk_adda_ul_mtkaif_event(struct snd_soc_dapm_widget *w,
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 	unsigned int rx_cfg2_0 = AFE_MTKAIF_RX_CFG2_BASE;
 	unsigned int rx_cfg2_1 = AFE_MTKAIF_RX_CFG2_BASE;
-	int phase0 = afe_priv->mtkaif_phase_cycle[0];
-	int phase1 = afe_priv->mtkaif_phase_cycle[1];
+	int cycle0 = afe_priv->mtkaif_phase_cycle[0];
+	int cycle1 = afe_priv->mtkaif_phase_cycle[1];
+	int delay_cycle = cycle0 > cycle1 ? cycle0 - cycle1 : cycle1 - cycle0;
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_write(afe->regmap, AFE_MTKAIF0_CFG0, AFE_MTKAIF_CFG0_CFG);
-		regmap_write(afe->regmap, AFE_MTKAIF1_CFG0, AFE_MTKAIF_CFG0_CFG);
-		regmap_write(afe->regmap, AFE_MTKAIF0_CFG0, AFE_MTKAIF_CFG0_EN);
-		regmap_write(afe->regmap, AFE_MTKAIF1_CFG0, AFE_MTKAIF_CFG0_EN);
-
 		/*
-		 * Program the per-MISO RX sampling delay from the calibration
-		 * result instead of a fixed value: delay whichever line locked
-		 * at the lower phase by the phase difference so both are sampled
-		 * together. When both lock at the same phase the delay is zero.
+		 * Program the per-MISO RX sampling delay from the measured
+		 * monitor cycle counts: delay the line with the lower count by
+		 * the difference so both lines are sampled together. When both
+		 * counts are equal the delay is zero.
 		 */
-		if (phase0 > phase1)
+		if (delay_cycle > AFE_MTKAIF_RXIF_DELAY_CYCLE_MAX) {
+			dev_err(afe->dev,
+				"MTKAIF RX cycle difference out of range: %d/%d\n",
+				cycle0, cycle1);
+			return -ERANGE;
+		}
+		if (cycle0 > cycle1)
 			rx_cfg2_1 |= AFE_MTKAIF_RXIF_DELAY_DATA |
-				((phase0 - phase1) << AFE_MTKAIF_RXIF_DELAY_CYCLE_SFT);
-		else if (phase1 > phase0)
+				     FIELD_PREP(AFE_MTKAIF_RXIF_DELAY_CYCLE_MASK,
+						delay_cycle);
+		else if (cycle1 > cycle0)
 			rx_cfg2_0 |= AFE_MTKAIF_RXIF_DELAY_DATA |
-				((phase1 - phase0) << AFE_MTKAIF_RXIF_DELAY_CYCLE_SFT);
+				     FIELD_PREP(AFE_MTKAIF_RXIF_DELAY_CYCLE_MASK,
+						delay_cycle);
 
-		regmap_write(afe->regmap, AFE_MTKAIF0_RX_CFG2, rx_cfg2_0);
-		regmap_write(afe->regmap, AFE_MTKAIF1_RX_CFG2, rx_cfg2_1);
-		regmap_write(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
-			     AFE_ADDA_MTKAIF_RX_CFG0_UL);
+		ret = mtk_adda_mtkaif_get(afe);
+		if (ret)
+			return ret;
+
+		ret = regmap_write(afe->regmap, AFE_MTKAIF0_RX_CFG2, rx_cfg2_0);
+		if (!ret)
+			ret = regmap_write(afe->regmap, AFE_MTKAIF1_RX_CFG2,
+					   rx_cfg2_1);
+		if (!ret)
+			ret = regmap_write(afe->regmap, AFE_ADDA_MTKAIF_RX_CFG0,
+					   AFE_ADDA_MTKAIF_RX_CFG0_UL);
+		if (ret)
+			mtk_adda_mtkaif_put(afe);
+		return ret;
+	case SND_SOC_DAPM_POST_PMD:
+		mtk_adda_mtkaif_put(afe);
 		break;
 	default:
 		break;
@@ -300,7 +513,7 @@ static const struct snd_soc_dapm_widget mtk_dai_adda_widgets[] = {
 
 	SND_SOC_DAPM_SUPPLY_S("ADDA UL MTKAIF", SUPPLY_SEQ_ADDA_UL_MTKAIF,
 			      SND_SOC_NOPM, 0, 0, mtk_adda_ul_mtkaif_event,
-			      SND_SOC_DAPM_PRE_PMU),
+			      SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 };
 
 static const struct snd_soc_dapm_route mtk_dai_adda_routes[] = {
@@ -411,6 +624,8 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 	struct mt6878_afe_private *afe_priv = afe->platform_priv;
 	unsigned int rate = params_rate(params);
 	struct mtk_afe_adda_priv *adda_priv;
+	u32 rate_word;
+	int ret;
 
 	adda_priv = afe_priv->dai_priv[dai->id];
 	if (!adda_priv)
@@ -438,6 +653,8 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 				     mtk_adda_dl_gain_word(adda_priv->dl_gain));
 			regmap_write(afe->regmap, AFE_ADDA_DL_SDM_DITHER_CON,
 				     0x190000);
+			guard(mutex)(&adda_priv->lock);
+			adda_priv->dl_src_capture_on = true;
 		}
 
 		/* uplink SRC gain (0 dB) - without this the SRC output is muted */
@@ -462,19 +679,14 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 		 * may already be set (e.g. the uplink feeds the modem PCM, whose
 		 * playback path powers it before the capture stream is set up)
 		 */
+		ret = mtk_adda_ul_rate_transform(afe, rate, &rate_word);
+		if (ret)
+			return ret;
 		regmap_update_bits(afe->regmap, AFE_ADDA_UL_SRC_CON0,
 				   (u32)~BIT(AFE_ADDA_UL_SRC_CON0_SRC_ON_SFT),
-				   mtk_adda_ul_rate_transform(afe, rate));
+				   rate_word);
 
-		/* ADDA analog interface: UL clock, UL config and UL AFE-on */
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0, 0x3f, 0x1d);
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
-				   AFE_ADDA_UL_DL_CON0_UL_CFG,
-				   AFE_ADDA_UL_DL_CON0_UL_CFG);
-		regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
-				   AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON,
-				   AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON);
-
+		/* The ADDA UL clock/AFE-on are driven by the DAPM event. */
 		return 0;
 	}
 
@@ -490,22 +702,14 @@ static int mtk_dai_adda_hw_params(struct snd_pcm_substream *substream,
 	/* set the downlink SRC rate and turn the SRC on (bit1) plus the
 	 * downlink mute-off/enable at bit0, matching stock playback.
 	 */
+	ret = mtk_adda_dl_rate_transform(afe, rate, &rate_word);
+	if (ret)
+		return ret;
 	regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON0,
-		     mtk_adda_dl_rate_transform(afe, rate) |
+		     rate_word |
 		     BIT(AFE_ADDA_DL_SRC2_CON0_SRC_ON_SFT) | BIT(0));
 	regmap_write(afe->regmap, AFE_ADDA_DL_SRC2_CON1,
 		     mtk_adda_dl_gain_word(adda_priv->dl_gain));
-
-	/*
-	 * ADDA analog interface clock and downlink AFE-on. The AFE-on bit must
-	 * be set for the ADDA downlink to drive the MTKAIF TX link to the codec;
-	 * without it the SRC runs but no samples reach the MT6369 DAC (silent
-	 * receiver and speaker).
-	 */
-	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0, 0x3f, 0x1d);
-	regmap_update_bits(afe->regmap, AFE_ADDA_UL_DL_CON0,
-			   AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON,
-			   AFE_ADDA_UL_DL_CON0_ADDA_AFE_ON);
 
 	/* sigma-delta dither */
 	regmap_write(afe->regmap, AFE_ADDA_DL_SDM_DITHER_CON, 0x190000);
@@ -520,7 +724,9 @@ static const struct snd_soc_dai_ops mtk_dai_adda_ops = {
 
 /* dai driver */
 #define MTK_ADDA_PLAYBACK_RATES (SNDRV_PCM_RATE_8000_48000 |\
+				 SNDRV_PCM_RATE_88200 |\
 				 SNDRV_PCM_RATE_96000 |\
+				 SNDRV_PCM_RATE_176400 |\
 				 SNDRV_PCM_RATE_192000)
 
 /* the uplink SRC has no 11.025/22.05/44.1 kHz family, nor 12/24 kHz */
@@ -566,6 +772,7 @@ static int mt6878_dai_adda_set_priv(struct mtk_base_afe *afe)
 	if (!priv)
 		return -ENOMEM;
 
+	mutex_init(&priv->lock);
 	priv->dl_gain = MTK_ADDA_DL_GAIN_MAX;	/* 0 dB */
 	afe_priv->dai_priv[MT6878_DAI_ADDA] = priv;
 

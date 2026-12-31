@@ -206,6 +206,8 @@
  */
 #define AFE_ADDA_UL_DL_CON0_ADDA_UL_AFE_ON	BIT(30)
 #define AFE_ADDA_UL_DL_CON0_UL_CFG		0x7000
+#define AFE_ADDA_UL_DL_CON0_CLK_MASK		0x3f
+#define AFE_ADDA_UL_DL_CON0_CLK_VAL		0x1d
 
 /* ADDA DL_SRC2_CON0 48 kHz output-rate word (rate field already positioned). */
 #define AFE_ADDA_DL_SRC2_48K		0x0a0c1800
@@ -251,13 +253,14 @@
  * The base word holds the fixed sync-word config (SYNC_WORD0=3, SYNC_WORD1=6);
  * the per-line receive sampling delay is programmed on top of it from the
  * calibration result. Field layout matches the MT8196 generation:
- *   RXIF_DELAY_CYCLE = bits [15:12], RXIF_DELAY_DATA = bit 8.
- * The line that locks at the lower phase is delayed by the phase difference so
- * both MISO lines are sampled together (mirrors mt8195 mtkaif_rx_dcc_sync).
+ *   RXIF_DELAY_CYCLE = bits [15:12] (4 bits), RXIF_DELAY_DATA = bit 8.
+ * The line whose measured cycle count is larger is delayed by the difference
+ * so both MISO lines are sampled together (mirrors mt8195 mtkaif_rx_dcc_sync).
  */
 #define AFE_MTKAIF_RX_CFG2_BASE		0x06300000
 #define AFE_MTKAIF_RXIF_DELAY_DATA	BIT(8)
-#define AFE_MTKAIF_RXIF_DELAY_CYCLE_SFT	12
+#define AFE_MTKAIF_RXIF_DELAY_CYCLE_MASK	GENMASK(15, 12)
+#define AFE_MTKAIF_RXIF_DELAY_CYCLE_MAX	0xf
 
 /* ---- ETDM_IN4 / ETDM_OUT4 (I2S4 bus to the speaker smart-amps) ---- */
 /*

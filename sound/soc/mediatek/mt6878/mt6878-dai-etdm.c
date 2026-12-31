@@ -317,7 +317,7 @@ static void mt6878_etdm_in4_config(struct mtk_base_afe *afe,
 			   ETDM_IN_CON0_WORD_LENGTH_SFT,
 			   word_length << ETDM_IN_CON0_WORD_LENGTH_SFT);
 
-	/* cowork: I2SIN4 is the clock master of the I2S4 pair */
+	/* cowork: ETDM_OUT4 is the clock master and ETDM_IN4 syncs to it */
 	regmap_update_bits(map, ETDM_4_7_COWORK_CON0,
 			   ETDM_IN4_SLAVE_SEL_MASK << ETDM_IN4_SLAVE_SEL_SFT,
 			   ETDM_SLAVE_SEL_ETDMOUT4_MASTER <<
@@ -398,7 +398,7 @@ static void mt6878_etdm_out4_config(struct mtk_base_afe *afe,
 			   ETDM_OUT_CON0_WORD_LENGTH_SFT,
 			   word_length << ETDM_OUT_CON0_WORD_LENGTH_SFT);
 
-	/* cowork: I2SOUT4 is the data slave of the I2SIN4 master */
+	/* cowork: ETDM_OUT4 drives the I2S4 pair as the clock master */
 	regmap_update_bits(map, ETDM_4_7_COWORK_CON0,
 			   ETDM_OUT4_SLAVE_SEL_MASK <<
 			   ETDM_OUT4_SLAVE_SEL_SFT,
@@ -428,17 +428,16 @@ static int mtk_dai_i2sout4_hw_params(struct snd_pcm_substream *substream,
 	unsigned int mclk_rate;
 	int rate_code, conn_code;
 
-	/* APLL2 only produces the 48 kHz family; APLL1 is not wired up yet */
-	if (rate % 8000) {
-		dev_err(afe->dev,
-			"rate %u needs APLL1, which is not implemented\n",
-			rate);
-		return -EINVAL;
-	}
+	/*
+	 * APLL2 only produces the 48 kHz family; validate against the ETDM
+	 * rate/connection tables below (the 44.1 kHz family needs APLL1).
+	 */
 	rate_code = mt6878_etdm_rate_code(rate);
 	conn_code = mt6878_etdm_conn_code(rate);
 	if (rate_code < 0 || conn_code < 0) {
-		dev_err(afe->dev, "unsupported ETDM rate %u\n", rate);
+		dev_err(afe->dev,
+			"unsupported ETDM rate %u (needs APLL1 for the 44.1 kHz family)\n",
+			rate);
 		return -EINVAL;
 	}
 
@@ -470,10 +469,19 @@ static const struct snd_soc_dai_ops mtk_dai_i2sout4_ops = {
 	.hw_params = mtk_dai_i2sout4_hw_params,
 };
 
-#define MTK_I2SOUT4_RATES	(SNDRV_PCM_RATE_8000_48000 |\
-				 SNDRV_PCM_RATE_88200 |\
+/*
+ * The ETDM path via APLL2 runs the 48 kHz family. The rate/conn code tables
+ * support 8/12/16/24/32/48/96/192 kHz, so advertise exactly those (not the
+ * 44.1 kHz family, which hw_params rejects and would need APLL1). 12 kHz is
+ * 48 kHz / 4 and has a valid 1.536 MHz 128 fs MCLK divider from APLL2.
+ */
+#define MTK_I2SOUT4_RATES	(SNDRV_PCM_RATE_8000 |\
+				 SNDRV_PCM_RATE_12000 |\
+				 SNDRV_PCM_RATE_16000 |\
+				 SNDRV_PCM_RATE_24000 |\
+				 SNDRV_PCM_RATE_32000 |\
+				 SNDRV_PCM_RATE_48000 |\
 				 SNDRV_PCM_RATE_96000 |\
-				 SNDRV_PCM_RATE_176400 |\
 				 SNDRV_PCM_RATE_192000)
 
 #define MTK_I2SOUT4_FORMATS	(SNDRV_PCM_FMTBIT_S16_LE |\

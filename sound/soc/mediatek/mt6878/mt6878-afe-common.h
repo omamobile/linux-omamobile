@@ -14,13 +14,15 @@
  * downlink memif block at reg base 0x4444 (stride 0x30, ON bit 28); the MCU
  * interrupt block (CON 0x140 + n*8, CNT 0x144 + n*8); and a 32-bit MMIO
  * regmap. The hardware has 34 memif and 27 MCU interrupts in total; this
- * driver currently exposes the nine downlink interfaces (DL0..DL8) that make
- * up the playback path. The uplink/ETDM-in/HDMI memifs and their interrupts
- * are added as those capture paths are brought up.
+ * driver exposes the nine downlink interfaces (DL0..DL8), the VUL9 uplink
+ * interface and interrupts 0..9 used by them. The remaining uplink/ETDM-in/
+ * HDMI memifs and interrupts are not implemented yet.
  */
 
 #ifndef _MT6878_AFE_COMMON_H_
 #define _MT6878_AFE_COMMON_H_
+
+#include <linux/mutex.h>
 
 #include <sound/pcm.h>
 #include <sound/soc.h>
@@ -104,9 +106,14 @@ struct mtk_base_afe;
 
 /* per-ADDA-DAI private data (dai_priv[]) */
 struct mtk_afe_adda_priv {
+	/* protects the shared ADDA clock/SRC refs below */
+	struct mutex lock;
 	int dl_rate;
 	int ul_rate;
 	unsigned int dl_gain;	/* "ADDA DL Playback Volume" value */
+	int ul_dl_clk_refs;	/* AFE_ADDA_UL_DL_CON0 clock users */
+	bool dl_playback_on;	/* playback DAPM stage powered */
+	bool dl_src_capture_on;	/* capture enabled the downlink SRC clock */
 };
 
 /* per-I2S/ETDM-DAI private data (dai_priv[]) */
@@ -140,15 +147,18 @@ struct mt6878_afe_private {
 
 	/* APLL2 state for the ETDM I2S speaker clock path */
 	bool apll2_enabled;
-	bool apll2_audio_h_gated;
+
+	/* MTKAIF link users (playback/capture); link config is shared */
+	struct mutex mtkaif_lock;
+	int mtkaif_refs;
 
 	int mtkaif_protocol;
 
 	/*
-	 * MTKAIF RX lock phase per MISO data line, found by the machine-driver
-	 * calibration at card init. Index 0 = MISO0 (MTKAIF0), 1 = MISO1
-	 * (MTKAIF1). The uplink bring-up derives the per-line RX_CFG2 sampling
-	 * delay from the difference between the two.
+	 * MTKAIF RX monitor cycle count per MISO data line, measured by the
+	 * machine-driver calibration at card init (monitor[3:0] for MISO0,
+	 * monitor[7:4] for MISO1). The uplink bring-up derives the per-line
+	 * RX_CFG2 sampling delay from the difference between the two counts.
 	 */
 	int mtkaif_phase_cycle[2];
 };

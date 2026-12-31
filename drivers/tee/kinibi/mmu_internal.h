@@ -34,11 +34,6 @@
  */
 #define PMD_ENTRIES_MAX	512
 
-struct tee_deleter {
-	void *object;
-	void (*delete)(void *object);
-};
-
 /*
  * A table that could be either a pmd or pte
  */
@@ -69,7 +64,6 @@ struct tee_mmu {
 	size_t				nr_pmd_entries;
 	/* Contains phys @ of ptes tables */
 	union mmu_table			pmd_table;
-	struct tee_deleter		*deleter;	/* map to free */
 	unsigned long			nr_pages;
 	int				pages_created;	/* Leak check */
 	int				pages_locked;	/* Leak check */
@@ -78,8 +72,6 @@ struct tee_mmu {
 	u32				flags;
 	/* Pages are from user space */
 	int				user;
-	/* Some front-ends need access to pages */
-	int				use_pages_and_vas;
 	/* ION case only */
 	struct dma_buf			*dma_buf;
 	struct dma_buf_attachment	*attach;
@@ -101,17 +93,5 @@ void tee_mmu_put(struct tee_mmu *mmu);
  * Fill in buffer info for MMU table.
  */
 void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map);
-
-/*
- * Give the MMU an object to release when released
- */
-void tee_mmu_set_deleter(struct tee_mmu *mmu, struct tee_deleter *deleter);
-
-/*
- * Allocate an MMU for an externally supplied page list.
- */
-struct tee_mmu *tee_mmu_wrap(struct tee_deleter *deleter, struct page **pages,
-			     unsigned long nr_pages,
-			     const struct mcp_buffer_map *buf);
 
 #endif /* MC_MMU_INTERNAL_H */

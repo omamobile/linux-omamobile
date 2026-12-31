@@ -19,14 +19,13 @@
 #include <linux/export.h>
 
 #include "public/GP/tee_client_api.h"
-#include "public/mc_user.h"
+#include <linux/mobicore_user.h>
 
 #include "platform.h"
 
 #include "main.h"
 #include "mci/mcinq.h"	/* TA termination codes */
 #include "client.h"
-#include "protocol.h"
 
 /* Macros */
 #define _TEEC_GET_PARAM_TYPE(t, i) (((t) >> (4 * (i))) & 0xF)
@@ -203,7 +202,7 @@ u32 teec_initialize_context(const char *name, struct teec_context *context)
 	}
 
 	/* Create client */
-	client = client_create(true, protocol_vm_id());
+	client = client_create(true, "");
 	if (!client)
 		return TEEC_ERROR_OUT_OF_MEMORY;
 
@@ -499,7 +498,6 @@ u32 teec_register_shared_memory(struct teec_context *context,
 		mc_dev_devel("shared_mem->flags is incorrect");
 		return TEEC_ERROR_BAD_PARAMETERS;
 	}
-#ifdef MC_FFA_FASTCALL
 	if (shared_mem->imp.tag != 0) {
 		mc_dev_devel("shared_mem->imp.tag must be equal to 0");
 		return TEEC_ERROR_BAD_PARAMETERS;
@@ -509,7 +507,6 @@ u32 teec_register_shared_memory(struct teec_context *context,
 		mc_dev_devel("shared_mem->imp.handle must be equal to 0");
 		return TEEC_ERROR_BAD_PARAMETERS;
 	}
-#endif
 	return teec_register_memory(context, shared_mem);
 }
 EXPORT_SYMBOL(teec_register_shared_memory);
@@ -546,6 +543,10 @@ u32 teec_allocate_shared_memory(struct teec_context *context,
 	}
 	if (!shared_mem->flags) {
 		mc_dev_devel("shared_mem->flags is incorrect");
+		return TEEC_ERROR_BAD_PARAMETERS;
+	}
+	if (!shared_mem->size || shared_mem->size > BUFFER_LENGTH_MAX) {
+		mc_dev_devel("shared_mem->size is incorrect");
 		return TEEC_ERROR_BAD_PARAMETERS;
 	}
 
@@ -652,18 +653,6 @@ void teec_request_cancellation(struct teec_operation *operation)
 }
 EXPORT_SYMBOL(teec_request_cancellation);
 
-#ifndef MC_FFA_FASTCALL
-
-u32 teec_tt_lend_shared_memory(struct teec_context *context,
-			       struct teec_shared_memory *shared_mem,
-			       u64 tag, u64 *handle)
-{
-	return -EOPNOTSUPP;
-}
-EXPORT_SYMBOL(teec_tt_lend_shared_memory);
-
-#else
-
 u32 teec_tt_lend_shared_memory(struct teec_context *context,
 			       struct teec_shared_memory *shared_mem,
 			       u64 tag, u64 *handle)
@@ -694,5 +683,3 @@ u32 teec_tt_lend_shared_memory(struct teec_context *context,
 	return TEEC_SUCCESS;
 }
 EXPORT_SYMBOL(teec_tt_lend_shared_memory);
-
-#endif

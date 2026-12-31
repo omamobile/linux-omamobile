@@ -53,13 +53,12 @@ MODULE_IMPORT_NS("DMA_BUF");
 
 #include "platform.h"
 
-#include "public/mc_user.h"
+#include <linux/mobicore_user.h>
 
 #include "mci/mcimcp.h"
 
 #include "main.h"
 #include "mcp.h"	/* mcp_buffer_map */
-#include "protocol.h"	/* protocol_fe_uses_pages_and_vas */
 #include "mmu.h"
 #include "mmu_internal.h"
 #include "fastcall.h"
@@ -196,11 +195,18 @@ static inline long gup_local_repeat(struct mm_struct *mm, uintptr_t start,
 	return ret;
 }
 
-static void tee_mmu_delete(struct tee_mmu *mmu)
+static int tee_mmu_delete(struct tee_mmu *mmu)
 {
 	unsigned long i, nr_pages_left = mmu->nr_pages;
+	int ret;
 
-	fc_reclaim_buffer(mmu);
+	ret = fc_reclaim_buffer(mmu);
+	if (ret) {
+		mc_dev_err(ret,
+			   "cannot reclaim mmu %p handle %llx, keeping pages pinned",
+			   mmu, mmu->handle);
+		return ret;
+	}
 
 #ifdef CONFIG_DMA_SHARED_BUFFER
 	if (mmu->dma_buf) {
@@ -224,22 +230,10 @@ static void tee_mmu_delete(struct tee_mmu *mmu)
 		if (!pte_table->page)
 			break;
 
-		if (mmu->user && mmu->use_pages_and_vas) {
-			struct page **page = pte_table->pages;
-			int j;
-
-			for (j = 0; j < nr_pages; j++, page++)
-#if KERNEL_VERSION(5, 10, 0) > LINUX_VERSION_CODE
-				put_page(*page);
-#else
-				unpin_user_page(*page);
-#endif
-
-			mmu->pages_locked -= nr_pages;
-		} else if (mmu->user) {
+		if (mmu->user) {
 			u64 *pte64 = pte_table->entries;
 			pte_t pte;
-			int j;
+			int j, released = 0;
 
 			for (j = 0; j < nr_pages; j++) {
 #if (KERNEL_VERSION(4, 7, 0) > LINUX_VERSION_CODE) || defined(CONFIG_ARM)
@@ -264,9 +258,10 @@ static void tee_mmu_delete(struct tee_mmu *mmu)
 #else
 				unpin_user_page(pte_page(pte));
 #endif
+				released++;
 			}
 
-			mmu->pages_locked -= nr_pages;
+			mmu->pages_locked -= released;
 		}
 
 		mc_dev_devel("free PTE #%lu", i);
@@ -284,17 +279,14 @@ static void tee_mmu_delete(struct tee_mmu *mmu)
 		mc_dev_err(-EUCLEAN,
 			   "leak detected: still in use %d, still locked %d",
 			   mmu->pages_created, mmu->pages_locked);
-		/* Do not free the mmu, so the error can be spotted */
-		return;
 	}
-
-	if (mmu->deleter)
-		mmu->deleter->delete(mmu->deleter->object);
 
 	kfree(mmu);
 
 	/* Decrement debug counter */
 	atomic_dec(&g_ctx.c_mmus);
+
+	return 0;
 }
 
 static struct tee_mmu *tee_mmu_create_common(const struct mcp_buffer_map *b_map)
@@ -319,10 +311,6 @@ static struct tee_mmu *tee_mmu_create_common(const struct mcp_buffer_map *b_map)
 	mmu = tee_mmu_create_and_init();
 	if (IS_ERR(mmu))
 		return mmu;
-
-	/* Virtual front-ends do not use PTEs */
-	if (protocol_fe_uses_pages_and_vas())
-		mmu->use_pages_and_vas = true;
 
 	/* Buffer info */
 	mmu->offset = b_map->offset;
@@ -386,28 +374,17 @@ err_attach:
 #ifdef CONFIG_DMA_SHARED_BUFFER
 static int mmu_fill_dma_pages(struct tee_mmu *mmu, struct page **pages)
 {
-	struct sg_mapping_iter miter;
+	struct sg_page_iter piter;
 	unsigned long got = 0;
 
 	if (!mmu->sgt || IS_ERR(mmu->sgt))
 		return -EINVAL;
 
-	sg_miter_start(&miter, mmu->sgt->sgl, mmu->sgt->nents,
-		       SG_MITER_FROM_SG);
-	while (got < mmu->nr_pages && sg_miter_next(&miter)) {
-		struct page *page = miter.page;
-		unsigned long len = miter.length;
-
-		if (len & ~PAGE_MASK) {
-			sg_miter_stop(&miter);
-			return -EINVAL;
-		}
-		while (len && got < mmu->nr_pages) {
-			pages[got++] = page++;
-			len -= PAGE_SIZE;
-		}
+	for_each_sg_page(mmu->sgt->sgl, &piter, mmu->sgt->nents, 0) {
+		if (got >= mmu->nr_pages)
+			break;
+		pages[got++] = sg_page_iter_page(&piter);
 	}
-	sg_miter_stop(&miter);
 
 	return got == mmu->nr_pages ? 0 : -EINVAL;
 }
@@ -503,12 +480,8 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 		mmu->pages_created++;
 
 		/* Add page address to pmd table if needed */
-		if (mmu->use_pages_and_vas)
-			mmu->pmd_table.vas[chunk] =
-				mmu->pte_tables[chunk].page;
-		else
-			mmu->pmd_table.entries[chunk] =
-			       virt_to_phys(mmu->pte_tables[chunk].addr);
+		mmu->pmd_table.entries[chunk] =
+		       virt_to_phys(mmu->pte_tables[chunk].addr);
 
 		/* Get pages */
 		if (mmu->dma_buf) {
@@ -585,22 +558,23 @@ struct tee_mmu *tee_mmu_create(struct mm_struct *mm,
 			}
 		} else {
 			/* Buffer kmalloc'ed in kernel space */
-			struct page *page = virt_to_page(reader);
+			struct page *page;
 
+			if (!virt_addr_valid(reader)) {
+				ret = -EINVAL;
+				mc_dev_err(ret, "invalid kernel address");
+				goto end;
+			}
+			page = virt_to_page(reader);
 			reader += nr_pages * PAGE_SIZE;
 			for (i = 0; i < nr_pages; i++)
 				pages[i] = page++;
 		}
 
 		/* Create Table of physical addresses*/
-		if (mmu->use_pages_and_vas) {
-			memcpy(mmu->pte_tables[chunk].pages, pages,
-			       nr_pages * sizeof(*pages));
-		} else {
-			for (i = 0; i < nr_pages; i++) {
-				mmu->pte_tables[chunk].entries[i] =
-						page_to_phys(pages[i]);
-			}
+		for (i = 0; i < nr_pages; i++) {
+			mmu->pte_tables[chunk].entries[i] =
+					page_to_phys(pages[i]);
 		}
 		pages += nr_pages;
 	}
@@ -627,18 +601,6 @@ end:
 		mmu, mmu->user ? "user" : "kernel", buf->va, mmu->length,
 		mmu->offset, mmu->flags, mmu->pmd_table.page);
 	return mmu;
-}
-
-struct tee_mmu *tee_mmu_wrap(struct tee_deleter *deleter, struct page **pages,
-			     unsigned long nr_pages,
-			     const struct mcp_buffer_map *b_map)
-{
-	return ERR_PTR(-EINVAL);
-}
-
-void tee_mmu_set_deleter(struct tee_mmu *mmu, struct tee_deleter *deleter)
-{
-	mmu->deleter = deleter;
 }
 
 static void tee_mmu_release(struct kref *kref)
@@ -668,13 +630,8 @@ u64 tee_mmu_get_handle(struct tee_mmu *mmu)
 
 void tee_mmu_buffer(struct tee_mmu *mmu, struct mcp_buffer_map *map)
 {
-#ifdef MC_FFA_FASTCALL
 	map->type = WSM_FFA;
 	map->addr = mmu->handle;
-#else
-	map->type = WSM_L1;
-	map->addr = mmu->handle;
-#endif
 
 	map->secure_va = 0;
 	map->offset = mmu->offset;

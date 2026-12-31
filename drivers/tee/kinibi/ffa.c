@@ -23,9 +23,8 @@
 #include "ffa.h"
 #include "mmu.h"
 #include "mmu_internal.h"
-#include "public/mc_user.h"
+#include <linux/mobicore_user.h>
 
-#ifdef MC_FFA_FASTCALL
 #include <linux/arm_ffa.h>
 #include "public/trustonic_ffa_api.h"
 
@@ -92,16 +91,21 @@ static int ffa_probe(struct ffa_device *ffa_dev)
 	}
 
 	mutex_lock(&l_ffa_ctx_lock);
-	l_ffa_ctx.dev = ffa_dev;
-	l_ffa_ctx.ops = ffa_ops;
-	mutex_unlock(&l_ffa_ctx_lock);
-
+	if (l_ffa_ctx.dev) {
+		mutex_unlock(&l_ffa_ctx_lock);
+		mc_dev_err(-EBUSY, "FFA partition already bound");
+		return -EBUSY;
+	}
 	/*
 	 * Kinibi's MobiCore fastcalls carry 32-bit command and parameter
 	 * registers over the SMC32 FFA_MSG_SEND_DIRECT_REQ call, even though
 	 * the SP itself runs AArch64 at S-EL2 (spmc_dtb execution-state 0).
+	 * Set the mode before publishing the context to other callers.
 	 */
 	ffa_ops->msg_ops->mode_32bit_set(ffa_dev);
+	l_ffa_ctx.dev = ffa_dev;
+	l_ffa_ctx.ops = ffa_ops;
+	mutex_unlock(&l_ffa_ctx_lock);
 
 	mc_dev_info("bound FFA partition 0x%x (SMC32 direct messages)",
 		    ffa_dev->vm_id);
@@ -279,6 +283,24 @@ int ffa_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag)
 				&mmu->handle);
 }
 
+int ffa_reclaim_share(u64 handle)
+{
+	int ret;
+
+	if (!handle)
+		return 0;
+
+	mutex_lock(&l_ffa_ctx_lock);
+	if (!ffa_ctx_ready_locked())
+		ret = -ENODEV;
+	else
+		ret = l_ffa_ctx.ops->mem_ops->memory_reclaim(
+			handle, FFA_MEMORY_RECLAIM_KEEP_MEMORY);
+	mutex_unlock(&l_ffa_ctx_lock);
+
+	return ret;
+}
+
 int ffa_reclaim_buffer(struct tee_mmu *mmu)
 {
 	int ret;
@@ -286,13 +308,9 @@ int ffa_reclaim_buffer(struct tee_mmu *mmu)
 	if (!mmu || !mmu->handle)
 		return 0;
 
-	mutex_lock(&l_ffa_ctx_lock);
-	if (!ffa_ctx_ready_locked())
-		ret = -ENODEV;
-	else
-		ret = l_ffa_ctx.ops->mem_ops->memory_reclaim(mmu->handle,
-							     FFA_MEMORY_RECLAIM_KEEP_MEMORY);
-	mutex_unlock(&l_ffa_ctx_lock);
+	ret = ffa_reclaim_share(mmu->handle);
+	if (!ret)
+		mmu->handle = 0;
 
 	return ret;
 }
@@ -390,5 +408,3 @@ int tt_ffa_memory_reclaim(u64 handle, u64 tag)
 	return ret;
 }
 EXPORT_SYMBOL(tt_ffa_memory_reclaim);
-
-#endif /* MC_FFA_FASTCALL */

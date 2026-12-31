@@ -22,6 +22,7 @@
 #include <linux/uaccess.h>
 #include <linux/sched.h>
 #include <linux/completion.h>
+#include <linux/jiffies.h>
 #include <linux/vmalloc.h>
 #include <linux/module.h>
 #include <linux/random.h>
@@ -32,15 +33,14 @@
 #endif
 #include <linux/freezer.h>
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 
 #include "main.h"
 #include "mci/mcloadformat.h"		/* struct mclf_header */
 #include "mmu.h"			/* For load_check and load_token */
 #include "mcp.h"
 #include "nq.h"
-#include "protocol.h"
 #include "client.h"
 #include "admin.h"
 
@@ -261,14 +261,17 @@ int mc_admin_wait_for_daemon(void)
 	return 0;
 }
 
-static int request_send(u32 command, const struct mc_uuid_t *uuid, bool is_gp)
+static int request_send(u32 command, const struct mc_uuid_t *uuid, bool is_gp,
+			bool wait_for_daemon, unsigned int timeout_ms)
 {
 	int ret = 0;
 
 	/* Prepare request */
-	ret = mc_admin_wait_for_daemon();
-	if (ret)
-		return ret;
+	if (wait_for_daemon) {
+		ret = mc_admin_wait_for_daemon();
+		if (ret)
+			return ret;
+	}
 
 	mutex_lock(&g_request.states_mutex);
 	WARN_ON(g_request.client_state != IDLE);
@@ -308,6 +311,18 @@ static int request_send(u32 command, const struct mc_uuid_t *uuid, bool is_gp)
 
 	/* Wait for header */
 	do {
+		if (timeout_ms) {
+			long wait_ret = wait_for_completion_interruptible_timeout(
+				&g_request.server_complete,
+				msecs_to_jiffies(timeout_ms));
+			if (wait_ret > 0) {
+				ret = 0;
+				break;
+			}
+			ret = wait_ret < 0 ? (int)wait_ret : -ETIMEDOUT;
+			break;
+		}
+
 		ret = wait_for_completion_interruptible(
 						&g_request.server_complete);
 		if (!ret)
@@ -319,6 +334,11 @@ static int request_send(u32 command, const struct mc_uuid_t *uuid, bool is_gp)
 		 */
 		msleep(500);
 	} while (1);
+	if (ret) {
+		request_cancel();
+		mc_dev_devel("ret=%d", ret);
+		return ret;
+	}
 	mc_dev_devel("response received");
 
 	/* Server should be waiting with some data for us */
@@ -438,7 +458,7 @@ static int tee_object_get_request(const struct mc_uuid_t *uuid, bool is_gp,
 	channel_lock();
 
 	/* Send request and wait for header */
-	ret = request_send(MC_DRV_GET_TRUSTLET, uuid, is_gp);
+	ret = request_send(MC_DRV_GET_TRUSTLET, uuid, is_gp, true, 0);
 	if (ret)
 		goto end;
 
@@ -490,12 +510,29 @@ struct tee_object *tee_object_get(const struct mc_uuid_t *uuid, bool is_gp)
 static void mc_admin_sendcrashdump(void)
 {
 	int ret = 0;
+	bool connected;
 
-	/* Lock communication channel */
-	channel_lock();
+	if (!l_ctx.is_initialised)
+		return;
 
-	/* Send request and wait for header */
-	ret = request_send(MC_DRV_SIGNAL_CRASH, NULL, false);
+	mutex_lock(&g_request.states_mutex);
+	connected = g_request.server_state != NOT_CONNECTED;
+	mutex_unlock(&g_request.states_mutex);
+	if (!connected) {
+		mc_dev_devel("daemon not connected, skipping crashdump");
+		return;
+	}
+
+	/*
+	 * The TEE stop notifier can run from probe or a blocking teardown
+	 * path: never wait for a daemon, and do not sleep on the request
+	 * channel if another caller owns it.
+	 */
+	if (!mutex_trylock(&g_request.mutex))
+		return;
+
+	/* Send request and wait (briefly) for the header */
+	ret = request_send(MC_DRV_SIGNAL_CRASH, NULL, false, false, 1000);
 	if (ret)
 		goto end;
 
@@ -503,7 +540,7 @@ static void mc_admin_sendcrashdump(void)
 	request_cancel();
 
 end:
-	channel_unlock();
+	mutex_unlock(&g_request.mutex);
 }
 
 static int tee_stop_notifier_fn(struct notifier_block *nb, unsigned long event,
@@ -787,7 +824,10 @@ static long admin_ioctl(struct file *file, unsigned int cmd,
 		info.drv_version = MC_VERSION(MCDRVMODULEAPI_VERSION_MAJOR,
 					      MCDRVMODULEAPI_VERSION_MINOR);
 		info.initial_cmd_id = g_request.request_id;
-		ret = copy_to_user(uarg, &info, sizeof(info));
+		if (copy_to_user(uarg, &info, sizeof(info)))
+			ret = -EFAULT;
+		else
+			ret = 0;
 		break;
 	}
 	case MC_ADMIN_IO_LOAD_DRIVER: {
@@ -801,7 +841,7 @@ static long admin_ioctl(struct file *file, unsigned int cmd,
 
 		/* Make sure we have a local client */
 		if (!client) {
-			client = client_create(true, protocol_vm_id());
+			client = client_create(true, "");
 			/* Store client for future use/close */
 			file->private_data = client;
 		}
@@ -918,9 +958,6 @@ static const struct file_operations mc_admin_fops = {
 	.open = admin_open,
 	.release = admin_release,
 	.unlocked_ioctl = admin_ioctl,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl = admin_ioctl,
-#endif
 	.write = admin_write,
 	.read = admin_read,
 };

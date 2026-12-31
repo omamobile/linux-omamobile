@@ -31,6 +31,7 @@
 
 /* Default length of the log ring buffer 256KiB */
 #define LOG_BUF_ORDER			6
+#define LOG_BUF_SIZE			(BIT(LOG_BUF_ORDER) * PAGE_SIZE)
 
 /* Max Len of a log line for printing */
 #define LOG_LINE_SIZE			256
@@ -160,24 +161,65 @@ static inline int log_msg(void *data)
 static void logging_worker(struct kthread_work *work)
 {
 	static DEFINE_MUTEX(local_mutex);
+	u32 length, iterations, max_iterations;
 
 	mutex_lock(&local_mutex);
-	while (log_ctx.trace_buf->head != log_ctx.trace_buf->tail) {
-		u32 tail = log_ctx.trace_buf->tail;
+	if (!log_ctx.trace_buf)
+		goto out;
 
-		if (log_ctx.trace_buf->version != MC_LOG_VERSION) {
-			mc_dev_err(-EINVAL, "Bad log data v%d (exp. v%d), stop",
-				   log_ctx.trace_buf->version, MC_LOG_VERSION);
+	if (READ_ONCE(log_ctx.trace_buf->version) != MC_LOG_VERSION) {
+		mc_dev_err(-EINVAL, "Bad log data v%d (exp. v%d), stop",
+			   READ_ONCE(log_ctx.trace_buf->version),
+			   MC_LOG_VERSION);
+		log_ctx.dead = true;
+		goto out;
+	}
+
+	length = READ_ONCE(log_ctx.trace_buf->length);
+	if (!length || length > LOG_BUF_SIZE) {
+		mc_dev_err(-EINVAL, "Invalid log buffer length %u", length);
+		log_ctx.dead = true;
+		goto out;
+	}
+	if (length > LOG_BUF_SIZE - sizeof(struct mc_trace_buf))
+		length = LOG_BUF_SIZE - sizeof(struct mc_trace_buf);
+
+	max_iterations = length / sizeof(struct mc_logmsg);
+	for (iterations = 0; iterations < max_iterations; iterations++) {
+		u32 head = READ_ONCE(log_ctx.trace_buf->head);
+		u32 tail = READ_ONCE(log_ctx.trace_buf->tail);
+
+		if (head == tail)
+			break;
+
+		if (head >= length || tail >= length) {
+			mc_dev_err(-EINVAL,
+				   "Bad log offsets head %u tail %u length %u",
+				   head, tail, length);
 			log_ctx.dead = true;
 			break;
 		}
 
+		if (READ_ONCE(log_ctx.trace_buf->version) != MC_LOG_VERSION) {
+			mc_dev_err(-EINVAL, "Bad log data v%d (exp. v%d), stop",
+				   READ_ONCE(log_ctx.trace_buf->version),
+				   MC_LOG_VERSION);
+			log_ctx.dead = true;
+			break;
+		}
+
+		if (tail > length - sizeof(struct mc_logmsg)) {
+			WRITE_ONCE(log_ctx.trace_buf->tail, 0);
+			continue;
+		}
+
 		tail += log_msg(&log_ctx.trace_buf->buff[tail]);
 		/* Wrap over if no space left for a complete message */
-		if (tail >= log_ctx.trace_buf->length)
+		if (tail >= length)
 			tail = 0;
-		log_ctx.trace_buf->tail = tail;
+		WRITE_ONCE(log_ctx.trace_buf->tail, tail);
 	}
+out:
 	mutex_unlock(&local_mutex);
 }
 
@@ -351,8 +393,13 @@ void logging_stop(void)
 	log_ctx.started = false;
 }
 
-void logging_exit(bool buffer_busy)
+void logging_exit(bool keep_buffer)
 {
-	if (!buffer_busy)
+	/*
+	 * The trace pages can only stay shared with the TEE if FFA reclaim
+	 * failed (keep_buffer) or it was never handed to the TEE.
+	 */
+	if (!keep_buffer && log_ctx.trace_page)
 		free_pages(log_ctx.trace_page, LOG_BUF_ORDER);
+	log_ctx.trace_page = 0;
 }

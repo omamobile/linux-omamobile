@@ -34,8 +34,8 @@
 #endif
 
 #include "public/GP/tee_client_api.h"	/* GP error codes/origins FIXME move */
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 
 #include "mci/mcimcp.h"
 #include "mci/mcifc.h"
@@ -47,7 +47,6 @@
 #include "admin.h"              /* tee_object* for 'blob' */
 #include "mmu.h"                /* MMU for 'blob' */
 #include "nq.h"
-#include "protocol_common.h"
 #include "iwp.h"
 
 #define IWP_RETRIES		5
@@ -115,18 +114,24 @@ static void iwp_notif_handler(u32 id, u32 payload)
 			break;
 		}
 	}
-	mutex_unlock(&l_ctx.sessions_lock);
 
 	if (!iwp_session) {
+		mutex_unlock(&l_ctx.sessions_lock);
 		mc_dev_err(-ENXIO, "IWP no session found for id=0x%x slot=0x%x",
 			   id, payload);
 		return;
 	}
 
+	/*
+	 * Keep the sessions lock while updating the session and completing
+	 * waiters: iwp_session_release() removes the session under this lock
+	 * before the containing tee_session can be freed.
+	 */
 	mc_dev_devel("IWP: iwp_session [%p] id [%08x] slot [%08x]",
 		     iwp_session, id, payload);
 	nq_session_state_update(&iwp_session->nq_session, NQ_NOTIF_RECEIVED);
 	complete(&iwp_session->completion);
+	mutex_unlock(&l_ctx.sessions_lock);
 }
 
 void iwp_session_init(struct iwp_session *iwp_session,
@@ -148,10 +153,6 @@ static u64 iws_slot_get(void)
 	struct iws *iws;
 	u64 slot = INVALID_IWS_SLOT;
 
-	if (protocol_is_fe())
-		return (uintptr_t)kzalloc(sizeof(struct interworld_session),
-					  GFP_KERNEL);
-
 	mutex_lock(&l_ctx.iws_list_lock);
 	if (!list_empty(&l_ctx.free_iws)) {
 		iws = list_first_entry(&l_ctx.free_iws, struct iws, list);
@@ -169,11 +170,6 @@ static void iws_slot_put(u64 slot)
 {
 	struct iws *iws;
 	bool found = false;
-
-	if (protocol_is_fe()) {
-		kfree((void *)(uintptr_t)slot);
-		return;
-	}
 
 	mutex_lock(&l_ctx.iws_list_lock);
 	list_for_each_entry(iws, &l_ctx.allocd_iws, list) {
@@ -193,9 +189,6 @@ static void iws_slot_put(u64 slot)
 
 static inline struct interworld_session *slot_to_iws(u64 slot)
 {
-	if (protocol_is_fe())
-		return (struct interworld_session *)(uintptr_t)slot;
-
 	return (struct interworld_session *)((uintptr_t)l_ctx.iws + (u32)slot);
 }
 
@@ -390,9 +383,6 @@ int iwp_register_shared_mem(struct tee_mmu *mmu, u32 *sva,
 {
 	int ret;
 
-	if (protocol_is_fe())
-		return protocol_gp_register_shared_mem(mmu, sva, gp_ret);
-
 	ret = mcp_map(SID_MEMORY_REFERENCE, mmu, sva);
 	/* iwp_set_ret would override the origin if called after */
 	ret = iwp_set_ret(ret, gp_ret);
@@ -404,9 +394,6 @@ int iwp_register_shared_mem(struct tee_mmu *mmu, u32 *sva,
 
 int iwp_release_shared_mem(struct mcp_buffer_map *map)
 {
-	if (protocol_is_fe())
-		return protocol_gp_release_shared_mem(map);
-
 	return mcp_unmap(SID_MEMORY_REFERENCE, map);
 }
 
@@ -469,6 +456,8 @@ static int iwp_operation_to_iws(struct gp_operation *operation,
 			}
 			break;
 		case TEEC_MEMREF_WHOLE:
+			if (operation->params[i].memref.parent.size > U32_MAX)
+				return -EINVAL;
 			parents[i] = &operation->params[i].memref.parent;
 			iws->params[i].memref.offset = 0;
 			iws->params[i].memref.size =
@@ -476,13 +465,41 @@ static int iwp_operation_to_iws(struct gp_operation *operation,
 			break;
 		case TEEC_MEMREF_PARTIAL_INPUT:
 		case TEEC_MEMREF_PARTIAL_OUTPUT:
-		case TEEC_MEMREF_PARTIAL_INOUT:
-			parents[i] = &operation->params[i].memref.parent;
-			iws->params[i].memref.offset =
-				operation->params[i].memref.offset;
-			iws->params[i].memref.size =
-				operation->params[i].memref.size;
+		case TEEC_MEMREF_PARTIAL_INOUT: {
+			struct gp_regd_memref *memref =
+				&operation->params[i].memref;
+			u64 offset = memref->offset;
+			u64 size = memref->size;
+			u32 required;
+
+			if (param_type == TEEC_MEMREF_PARTIAL_INPUT)
+				required = TEEC_MEM_INPUT;
+			else if (param_type == TEEC_MEMREF_PARTIAL_OUTPUT)
+				required = TEEC_MEM_OUTPUT;
+			else
+				required = TEEC_MEM_INPUT | TEEC_MEM_OUTPUT;
+
+			if ((memref->parent.flags & required) != required) {
+				mc_dev_err(-EINVAL,
+					   "memref flags %x incompatible with type %x",
+					   memref->parent.flags, param_type);
+				return -EINVAL;
+			}
+			if (offset > U32_MAX || size > U32_MAX ||
+			    memref->parent.size > U32_MAX ||
+			    offset > memref->parent.size ||
+			    size > memref->parent.size - offset) {
+				mc_dev_err(-EINVAL,
+					   "memref range %llu+%llu outside parent %llu",
+					   offset, size, memref->parent.size);
+				return -EINVAL;
+			}
+
+			parents[i] = &memref->parent;
+			iws->params[i].memref.offset = (u32)offset;
+			iws->params[i].memref.size = (u32)size;
 			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -746,7 +763,7 @@ int iwp_open_session(
 	struct interworld_session *iws = slot_to_iws(iwp_session->slot);
 	struct interworld_session *op_iws = slot_to_iws(iwp_session->op_slot);
 	struct tee_object *obj = NULL;
-	int ret;
+	int ret = 0;
 
 	/* Operation is NULL for a backend call */
 	if (operation) {
@@ -788,7 +805,7 @@ int iwp_open_session(
 		mcuuid_to_tee_uuid(uuid, &op_iws->target_uuid);
 		/* Make sure the daemon had time to at least start */
 		mc_admin_wait_for_daemon();
-	} else if (!protocol_is_fe()) {
+	} else {
 		obj = tee_object_get(uuid, true);
 		if (IS_ERR(obj)) {
 			/* Tell SWd to load TA from SFS as not in registry */
@@ -796,8 +813,18 @@ int iwp_open_session(
 				obj = tee_object_select(uuid);
 		}
 
-		if (IS_ERR(obj))
-			return PTR_ERR(obj);
+		if (IS_ERR(obj)) {
+			ret = PTR_ERR(obj);
+			obj = NULL;
+			goto err_slots;
+		}
+
+		if (obj->length < sizeof(struct mclf_header)) {
+			ret = -EINVAL;
+			mc_dev_err(ret, "trustlet blob too short: %u",
+				   obj->length);
+			goto err_slots;
+		}
 
 		{
 			struct mclf_header *header = (struct mclf_header *)
@@ -815,7 +842,7 @@ int iwp_open_session(
 			ta_mmu = tee_mmu_create(NULL, &buf);
 			if (IS_ERR(ta_mmu)) {
 				ret = PTR_ERR(ta_mmu);
-				goto err_mmu;
+				goto err_slots;
 			}
 		}
 	}
@@ -839,12 +866,7 @@ int iwp_open_session(
 	mutex_unlock(&l_ctx.sessions_lock);
 
 	/* Send IWP open command */
-	if (protocol_is_fe())
-		ret = protocol_gp_open_session(iwp_session, uuid, ta_mmu, maps,
-					       iws, op_iws, gp_ret);
-	else
-		ret = iwp_cmd(iwp_session, SID_OPEN_TA, &op_iws->target_uuid,
-			      true);
+	ret = iwp_cmd(iwp_session, SID_OPEN_TA, &op_iws->target_uuid, true);
 
 	/* Temporary slot is not needed any more */
 	iws_slot_put(iwp_session->op_slot);
@@ -865,10 +887,11 @@ int iwp_open_session(
 			*iws_in = *iws;
 
 	} else {
-		/* Remove from list of sessions */
+		/* Remove from list of sessions and any queued notification */
 		mutex_lock(&l_ctx.sessions_lock);
 		list_del(&iwp_session->list);
 		mutex_unlock(&l_ctx.sessions_lock);
+		nq_session_exit(&iwp_session->nq_session);
 		iws_slot_put(iwp_session->slot);
 		mc_dev_devel("failed: %s from %s, ret %d",
 			     value_to_string(gp_ret->value),
@@ -881,11 +904,18 @@ int iwp_open_session(
 	if (obj)
 		tee_mmu_put(ta_mmu);
 
-err_mmu:
 	/* Delete secure object */
 	if (obj)
 		tee_object_free(obj);
 
+	return iwp_set_ret(ret, gp_ret);
+
+err_slots:
+	iws_slot_put(iwp_session->op_slot);
+	iws_slot_put(iwp_session->slot);
+	mutex_unlock(&iwp_session->iws_lock);
+	if (obj)
+		tee_object_free(obj);
 	return iwp_set_ret(ret, gp_ret);
 }
 
@@ -914,14 +944,10 @@ int iwp_close_session(
 	int ret = 0;
 
 	mutex_lock(&iwp_session->iws_lock);
-	if (protocol_is_fe()) {
-		ret = protocol_gp_close_session(iwp_session);
-	} else {
-		iwp_session->state = IWP_SESSION_CLOSE_REQUESTED;
+	iwp_session->state = IWP_SESSION_CLOSE_REQUESTED;
 
-		/* Send IWP open command */
-		ret = iwp_cmd(iwp_session, SID_CLOSE_SESSION, NULL, false);
-	}
+	/* Send IWP close command */
+	ret = iwp_cmd(iwp_session, SID_CLOSE_SESSION, NULL, false);
 
 	mutex_unlock(&iwp_session->iws_lock);
 	iwp_session_release(iwp_session);
@@ -995,11 +1021,7 @@ int iwp_invoke_command(
 		}
 	}
 
-	if (protocol_is_fe())
-		ret = protocol_gp_invoke_command(iwp_session, maps, iws,
-						 gp_ret);
-	else
-		ret = iwp_cmd(iwp_session, SID_INVOKE_COMMAND, NULL, true);
+	ret = iwp_cmd(iwp_session, SID_INVOKE_COMMAND, NULL, true);
 
 	/* Treat remote errors as errors, just use a specific errno */
 	if (!ret && iws->status != TEEC_SUCCESS)
@@ -1025,24 +1047,26 @@ int iwp_request_cancellation(
 	u64 slot)
 {
 	/* Pseudo IWP session for cancellation */
-	struct iwp_session iwp_session;
+	struct iwp_session *iwp_session;
 	int ret;
 
-	if (protocol_is_fe())
-		return protocol_gp_request_cancellation(
-			(uintptr_t)slot_to_iws(slot));
+	iwp_session = kzalloc_obj(*iwp_session, GFP_KERNEL);
+	if (!iwp_session)
+		return -ENOMEM;
 
-	iwp_session_init(&iwp_session, NULL);
+	iwp_session_init(iwp_session, NULL);
 	/* sid is local. Set is to SID_CANCEL_OPERATION to make things clear */
-	iwp_session.sid = SID_CANCEL_OPERATION;
-	iwp_session.slot = slot;
+	iwp_session->sid = SID_CANCEL_OPERATION;
+	iwp_session->slot = slot;
 	mutex_lock(&l_ctx.sessions_lock);
-	list_add_tail(&iwp_session.list, &l_ctx.sessions);
+	list_add_tail(&iwp_session->list, &l_ctx.sessions);
 	mutex_unlock(&l_ctx.sessions_lock);
-	ret = iwp_cmd(&iwp_session, SID_CANCEL_OPERATION, NULL, false);
+	ret = iwp_cmd(iwp_session, SID_CANCEL_OPERATION, NULL, false);
 	mutex_lock(&l_ctx.sessions_lock);
-	list_del(&iwp_session.list);
+	list_del(&iwp_session->list);
 	mutex_unlock(&l_ctx.sessions_lock);
+	nq_session_exit(&iwp_session->nq_session);
+	kfree(iwp_session);
 	return ret;
 }
 
@@ -1226,6 +1250,10 @@ void iwp_exit(void)
 {
 	mark_iwp_dead();
 	nq_unregister_tee_stop_notifier(&l_ctx.tee_stop_notifier);
+	kfree(l_ctx.iws_list_pool);
+	l_ctx.iws_list_pool = NULL;
+	INIT_LIST_HEAD(&l_ctx.free_iws);
+	INIT_LIST_HEAD(&l_ctx.allocd_iws);
 }
 
 int iwp_start(void)

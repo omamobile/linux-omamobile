@@ -33,8 +33,8 @@
 #include <linux/sched/task.h>	/* put_task_struct */
 #endif
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 
 #if KERNEL_VERSION(3, 5, 0) <= LINUX_VERSION_CODE
 #include <linux/uidgid.h>
@@ -396,7 +396,8 @@ static int has_group(const struct cred *cred, gid_t id_gid)
 
 static int check_prepare_identity(const struct mc_identity *identity,
 				  struct identity *mcp_identity,
-				  struct task_struct *task)
+				  struct task_struct *task,
+				  bool allow_kernel_login)
 {
 	struct mc_identity *mcp_id = (struct mc_identity *)mcp_identity;
 	u8 hash[SHA256_HASH_SIZE] = { 0 };
@@ -405,9 +406,16 @@ static int check_prepare_identity(const struct mc_identity *identity,
 	/* Copy login type */
 	mcp_identity->login_type = identity->login_type;
 
-	if (identity->login_type == LOGIN_PUBLIC ||
-	    identity->login_type == TEEC_TT_LOGIN_KERNEL)
+	if (identity->login_type == LOGIN_PUBLIC)
 		return 0;
+
+	if (identity->login_type == TEEC_TT_LOGIN_KERNEL) {
+		if (allow_kernel_login)
+			return 0;
+		mc_dev_err(-EACCES,
+			   "kernel login type requested by user client");
+		return -EACCES;
+	}
 
 	/* Fill in uid field */
 	if (identity->login_type == LOGIN_USER ||
@@ -506,7 +514,8 @@ struct tee_session *session_create(struct tee_client *client,
 		/* Check identity method and data. */
 		int ret;
 
-		ret = check_prepare_identity(identity, &mcp_identity, current);
+		ret = check_prepare_identity(identity, &mcp_identity, current,
+					     client_is_kernel(client));
 		if (ret)
 			return ERR_PTR(ret);
 	}
@@ -701,6 +710,13 @@ int session_mc_open_session(struct tee_session *session,
 			.flags = MC_IO_MAP_INPUT,
 		};
 
+		if (obj->length < sizeof(*header)) {
+			ret = -EINVAL;
+			mc_dev_err(ret, "trustlet blob too short: %u",
+				   obj->length);
+			goto err_mmu;
+		}
+
 		header = (const struct mclf_header *)(&obj->data);
 		if (info->type == TEE_MC_DRIVER &&
 		    (header->flags &
@@ -861,7 +877,7 @@ int session_mc_unmap(struct tee_session *session,
 	if (i == MC_MAP_MAX) {
 		ret = -EINVAL;
 		mc_dev_devel("maps[%d] va=%llx sva=%llx not found",
-			     i, buf[i].va, buf[i].sva);
+			     i, buf->va, buf->sva);
 		goto out;
 	}
 
@@ -909,6 +925,8 @@ static int map_gp_bufs(struct tee_session *session,
 		       struct iwp_buffer_map *maps)
 {
 	int i, ret = 0;
+
+	memset(maps, 0, sizeof(*maps) * MC_MAP_MAX);
 
 	/* Create WSMs from bufs */
 	mutex_lock(&session->wsms_lock);
@@ -964,6 +982,7 @@ int session_gp_open_session(struct tee_session *session,
 	int ret = 0;
 
 	memset(bufs, 0, sizeof(bufs));
+	memset(maps, 0, sizeof(maps));
 
 	ret = iwp_open_session_prepare(&session->iwp_session, operation, bufs,
 				       parents, gp_ret);
@@ -983,6 +1002,7 @@ int session_gp_open_session(struct tee_session *session,
 	client_operation.cancelled = false;
 	if (!client_gp_operation_add(session->client, &client_operation)) {
 		iwp_open_session_abort(&session->iwp_session);
+		unmap_gp_bufs(session, maps);
 		return iwp_set_ret(-ECANCELED, gp_ret);
 	}
 
@@ -994,42 +1014,6 @@ int session_gp_open_session(struct tee_session *session,
 	/* Cleanup */
 	client_gp_operation_remove(session->client, &client_operation);
 	unmap_gp_bufs(session, maps);
-	return ret;
-}
-
-int session_gp_open_session_domu(struct tee_session *session,
-				 const struct mc_uuid_t *uuid,
-				 struct tee_mmu *ta_mmu,
-				 u64 started,
-				 struct interworld_session *iws,
-				 struct tee_mmu **mmus,
-				 struct gp_return *gp_ret)
-{
-	/* TEEC_MEMREF_TEMP_* buffers to map */
-	struct client_gp_operation client_operation;
-	int ret = 0;
-
-	ret = iwp_open_session_prepare(&session->iwp_session, NULL, NULL, NULL,
-				       gp_ret);
-	if (ret)
-		return ret;
-
-	/* Tell client about operation */
-	client_operation.started = started;
-	client_operation.slot = iwp_session_slot(&session->iwp_session);
-	client_operation.cancelled = false;
-	if (!client_gp_operation_add(session->client, &client_operation)) {
-		iwp_open_session_abort(&session->iwp_session);
-		return iwp_set_ret(-ECANCELED, gp_ret);
-	}
-
-	/* Open/call TA */
-	ret = iwp_open_session(&session->iwp_session, uuid, ta_mmu,
-			       NULL, NULL, iws, mmus, gp_ret,
-			       client_vm_id(session->client));
-
-	/* Cleanup */
-	client_gp_operation_remove(session->client, &client_operation);
 	return ret;
 }
 
@@ -1045,6 +1029,7 @@ int session_gp_invoke_command(struct tee_session *session, u32 command_id,
 	int ret = 0;
 
 	memset(bufs, 0, sizeof(bufs));
+	memset(maps, 0, sizeof(maps));
 
 	ret = iwp_invoke_command_prepare(&session->iwp_session, command_id,
 					 operation, bufs, parents, gp_ret);
@@ -1064,6 +1049,7 @@ int session_gp_invoke_command(struct tee_session *session, u32 command_id,
 	client_operation.cancelled = false;
 	if (!client_gp_operation_add(session->client, &client_operation)) {
 		iwp_invoke_command_abort(&session->iwp_session);
+		unmap_gp_bufs(session, maps);
 		return iwp_set_ret(-ECANCELED, gp_ret);
 	}
 
@@ -1073,37 +1059,6 @@ int session_gp_invoke_command(struct tee_session *session, u32 command_id,
 	/* Cleanup */
 	client_gp_operation_remove(session->client, &client_operation);
 	unmap_gp_bufs(session, maps);
-	mutex_unlock(&session->iwp_session.iws_lock);
-	return ret;
-}
-
-int session_gp_invoke_command_domu(struct tee_session *session,
-				   u64 started, struct interworld_session *iws,
-				   struct tee_mmu **mmus,
-				   struct gp_return *gp_ret)
-{
-	struct client_gp_operation client_operation;
-	int ret = 0;
-
-	ret = iwp_invoke_command_prepare(&session->iwp_session, 0, NULL, NULL,
-					 NULL, gp_ret);
-	if (ret)
-		return ret;
-
-	/* Tell client about operation */
-	client_operation.started = started;
-	client_operation.slot = iwp_session_slot(&session->iwp_session);
-	client_operation.cancelled = false;
-	if (!client_gp_operation_add(session->client, &client_operation)) {
-		iwp_invoke_command_abort(&session->iwp_session);
-		return iwp_set_ret(-ECANCELED, gp_ret);
-	}
-
-	/* Call TA */
-	ret = iwp_invoke_command(&session->iwp_session, NULL, NULL, iws, mmus,
-				 gp_ret);
-	/* Cleanup */
-	client_gp_operation_remove(session->client, &client_operation);
 	mutex_unlock(&session->iwp_session.iws_lock);
 	return ret;
 }

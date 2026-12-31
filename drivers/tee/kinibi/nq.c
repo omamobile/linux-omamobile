@@ -35,7 +35,7 @@
 
 #include "platform.h"			/* CPU-related information */
 
-#include "public/mc_user.h"
+#include <linux/mobicore_user.h>
 
 #include "mci/mciheader.h"
 #include "mci/mcifc.h"
@@ -116,9 +116,15 @@ static struct {
 	u32			log_buffer_size;
 	bool			log_buffer_busy;
 
+	/* FFA memory-share handles for internal buffers */
+	u64			tee_sched_ffa_handle;
+	u64			mci_ffa_handle;
+	u64			trace_ffa_handle;
+
 	/* TEE affinity */
-	unsigned long		default_affinity_mask;
-	atomic_t		tee_affinity;
+	cpumask_t		default_affinity_mask;
+	cpumask_t		tee_affinity;
+	spinlock_t		affinity_lock;
 
 	/* TEE workers */
 	atomic_t		workers_started;
@@ -146,14 +152,34 @@ enum counter_id {
 	TEE_WORKER_COUNTER_RESUME
 };
 
-static long get_tee_affinity(void)
+static void get_tee_affinity(struct cpumask *mask)
 {
-	return atomic_read(&l_ctx.tee_affinity);
+	unsigned long flags;
+
+	spin_lock_irqsave(&l_ctx.affinity_lock, flags);
+	cpumask_copy(mask, &l_ctx.tee_affinity);
+	spin_unlock_irqrestore(&l_ctx.affinity_lock, flags);
 }
 
 static u32 get_workers(void)
 {
 	return atomic_read(&l_ctx.workers_run);
+}
+
+static void nq_reclaim_ffa_handle(u64 *handle, const char *name)
+{
+	int ret;
+
+	if (!*handle)
+		return;
+
+	ret = ffa_reclaim_share(*handle);
+	if (!ret) {
+		*handle = 0;
+		return;
+	}
+	mc_dev_err(ret, "failed to reclaim %s FFA share %llx", name,
+		   *handle);
 }
 
 #if KERNEL_VERSION(4, 0, 0) <= LINUX_VERSION_CODE
@@ -205,13 +231,15 @@ static inline bool notif_queue_full(void)
 {
 	struct notification_queue *tx = l_ctx.nq.tx;
 
-	return (tx->hdr.write_cnt - tx->hdr.read_cnt) == tx->hdr.queue_size;
+	return (u32)(READ_ONCE(tx->hdr.write_cnt) -
+		     READ_ONCE(tx->hdr.read_cnt)) >= NQ_NUM_ELEMS;
 }
 
 static inline void notif_queue_push(u32 session_id, u32 payload)
 {
 	struct notification_queue_header *hdr = &l_ctx.nq.tx->hdr;
-	u32 i = hdr->write_cnt % hdr->queue_size;
+	u32 write_cnt = READ_ONCE(hdr->write_cnt);
+	u32 i = write_cnt % NQ_NUM_ELEMS;
 
 	l_ctx.nq.tx->notification[i].session_id = session_id;
 	l_ctx.nq.tx->notification[i].payload = payload;
@@ -221,7 +249,7 @@ static inline void notif_queue_push(u32 session_id, u32 payload)
 	 */
 	smp_mb();
 
-	hdr->write_cnt++;
+	WRITE_ONCE(hdr->write_cnt, write_cnt + 1);
 	/*
 	 * Ensure write_cnt is written before new notification
 	 * We want a ARM dsb() / ARM64 dsb(sy) here
@@ -300,25 +328,37 @@ static int irq_bh_worker(void *arg)
 		if (!l_ctx.irq_bh_thread_run)
 			break;
 
-		/* Deal with all pending notifications in one go */
-		while ((rx->hdr.write_cnt - rx->hdr.read_cnt) > 0) {
+		/* Deal with all pending notifications in one bounded batch */
+		for (;;) {
 			struct notification nf;
+			u32 pending, read_cnt;
 
-			nf = rx->notification[
-				rx->hdr.read_cnt % rx->hdr.queue_size];
+			pending = (u32)(READ_ONCE(rx->hdr.write_cnt) -
+					READ_ONCE(rx->hdr.read_cnt));
+			if (!pending)
+				break;
+			if (pending > NQ_NUM_ELEMS)
+				pending = NQ_NUM_ELEMS;
 
-			/*
-			 * Ensure read_cnt writing happens after buffer read
-			 * We want a ARM dmb() / ARM64 dmb(sy) here
-			 */
-			smp_mb();
-			rx->hdr.read_cnt++;
-			/*
-			 * Ensure read_cnt writing finishes before reader
-			 * We want a ARM dsb() / ARM64 dsb(sy) here
-			 */
-			rmb();
-			nq_notif_handler(nf.session_id, nf.payload);
+			while (pending--) {
+				read_cnt = READ_ONCE(rx->hdr.read_cnt);
+				nf = rx->notification[
+					read_cnt % NQ_NUM_ELEMS];
+
+				/*
+				 * Ensure read_cnt writing happens after buffer read
+				 * We want a ARM dmb() / ARM64 dmb(sy) here
+				 */
+				smp_mb();
+				WRITE_ONCE(rx->hdr.read_cnt, read_cnt + 1);
+				/*
+				 * Ensure read_cnt writing finishes before reader
+				 * We want a ARM dsb() / ARM64 dsb(sy) here
+				 */
+				rmb();
+				nq_notif_handler(nf.session_id, nf.payload);
+			}
+			break;
 		}
 
 		/* This is needed to properly handle secure interrupts when */
@@ -355,79 +395,45 @@ static irqreturn_t irq_handler(int intr, void *arg)
 
 cpumask_t tee_set_affinity(void)
 {
-	cpumask_t old_affinity;
-	unsigned long affinity = get_tee_affinity();
-#if KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE
-	char buf_aff[64];
-#endif
+	cpumask_t old_affinity, affinity;
 
 #if KERNEL_VERSION(5, 3, 0) <= LINUX_VERSION_CODE
-	old_affinity = current->cpus_mask;
+	cpumask_copy(&old_affinity, &current->cpus_mask);
 #else
-	old_affinity = current->cpus_allowed;
+	cpumask_copy(&old_affinity, &current->cpus_allowed);
 #endif
+	get_tee_affinity(&affinity);
 
 	if (current->flags & PF_NO_SETAFFINITY) {
 		mc_dev_devel("skip setting affinity");
 		return old_affinity;
 	}
 
-#if KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE
-	cpulist_scnprintf(buf_aff, sizeof(buf_aff), &old_affinity);
-	mc_dev_devel("aff = %lx mask = %lx curr_aff = %s (pid = %u)",
-		     affinity,
-		     l_ctx.default_affinity_mask,
-		     buf_aff,
-		     current->pid);
-#else
-	mc_dev_devel("aff = %lx mask = %lx curr_aff = %*pbl (pid = %u)",
-		     affinity,
-		     l_ctx.default_affinity_mask,
+	mc_dev_devel("aff = %*pbl mask = %*pbl curr_aff = %*pbl (pid = %u)",
+		     cpumask_pr_args(&affinity),
+		     cpumask_pr_args(&l_ctx.default_affinity_mask),
 		     cpumask_pr_args(&old_affinity),
 		     current->pid);
-#endif
 	/* we only change affinity if current affinity is not
 	 * a subset of requested TEE affinity
 	 */
 	l_ctx.stat_set_affinity++;
-	if (!cpumask_subset(&old_affinity, to_cpumask(&affinity))) {
-		set_cpus_allowed_ptr(current, to_cpumask(&affinity));
+	if (!cpumask_subset(&old_affinity, &affinity)) {
+		set_cpus_allowed_ptr(current, &affinity);
 		l_ctx.stat_set_cpu_allowed++;
 	}
 
 	return old_affinity;
 }
 
-#if KERNEL_VERSION(4, 0, 0) > LINUX_VERSION_CODE
 void tee_restore_affinity(cpumask_t old_affinity)
 {
-	char buf_aff[64];
-	char buf_cur_aff[64];
+	cpumask_t current_affinity;
 
-	if (current->flags & PF_NO_SETAFFINITY) {
-		mc_dev_devel("skip restoring affinity");
-		return;
-	}
-
-	cpulist_scnprintf(buf_aff, sizeof(buf_aff), &old_affinity);
-	cpulist_scnprintf(buf_cur_aff,
-			  sizeof(buf_cur_aff),
-			  &current->cpus_allowed);
-	mc_dev_devel("aff = %s mask = %lx curr_aff = %s (pid = %u)",
-		     buf_aff,
-		     l_ctx.default_affinity_mask,
-		     buf_cur_aff,
-		     current->pid);
-	if (!cpumask_equal(&old_affinity, &current->cpus_allowed))
-		set_cpus_allowed_ptr(current, &old_affinity);
-}
-#else
-void tee_restore_affinity(cpumask_t old_affinity)
-{
 #if KERNEL_VERSION(5, 3, 0) <= LINUX_VERSION_CODE
-	cpumask_t current_affinity = current->cpus_mask;
+	cpumask_copy(&current_affinity, &current->cpus_mask);
 #else
-	cpumask_t current_affinity = current->cpus_allowed;
+	cpumask_copy(&current_affinity, &current->cpus_allowed);
 #endif
 
 	if (current->flags & PF_NO_SETAFFINITY) {
@@ -435,15 +441,14 @@ void tee_restore_affinity(cpumask_t old_affinity)
 		return;
 	}
 
-	mc_dev_devel("aff = %*pbl mask = %lx curr_aff = %*pbl (pid = %u)",
+	mc_dev_devel("aff = %*pbl mask = %*pbl curr_aff = %*pbl (pid = %u)",
 		     cpumask_pr_args(&old_affinity),
-		     l_ctx.default_affinity_mask,
+		     cpumask_pr_args(&l_ctx.default_affinity_mask),
 		     cpumask_pr_args(&current_affinity),
 		     current->pid);
 	if (!cpumask_equal(&old_affinity, &current_affinity))
 		set_cpus_allowed_ptr(current, &old_affinity);
 }
-#endif
 
 void nq_session_init(struct nq_session *session, bool is_gp)
 {
@@ -804,32 +809,26 @@ static int nq_boot_tee(void)
 		l_ctx.tee_sched->init_values.irq = irq_d->hwirq;
 #endif
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_share_mci_buffer(l_ctx.tee_sched,
 				   l_ctx.tee_sched_page_count,
-				   &tee_sched_buffer);
+				   &l_ctx.tee_sched_ffa_handle);
 	if (ret) {
 		mc_dev_err(ret, "TEE status buffer FFA memory share failed");
 		goto out;
 	}
-#else
-	tee_sched_buffer = virt_to_phys(l_ctx.tee_sched);
-#endif
+	tee_sched_buffer = l_ctx.tee_sched_ffa_handle;
 	ret = fc_sched_init(tee_sched_buffer, l_ctx.tee_sched_page_count);
 	logging_run();
 	if (ret)
 		goto out;
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_share_mci_buffer(l_ctx.mci, l_ctx.mci_page_count,
-				   &mci_buffer);
+				   &l_ctx.mci_ffa_handle);
 	if (ret) {
 		mc_dev_err(ret, "MCI buffer FFA memory share failed");
 		goto out;
 	}
-#else
-	mci_buffer = virt_to_phys(l_ctx.mci);
-#endif
+	mci_buffer = l_ctx.mci_ffa_handle;
 	ret = fc_mci_init(mci_buffer, l_ctx.mci_page_count);
 	logging_run();
 	if (ret)
@@ -897,6 +896,11 @@ static int nq_boot_tee(void)
 	} while (ret == -EAGAIN);
 
 out:
+	if (ret) {
+		nq_reclaim_ffa_handle(&l_ctx.mci_ffa_handle, "MCI");
+		nq_reclaim_ffa_handle(&l_ctx.tee_sched_ffa_handle,
+				      "TEE status");
+	}
 	tee_restore_affinity(old_affinity);
 	return ret;
 }
@@ -1166,10 +1170,13 @@ static int tee_worker(void *arg)
 
 		/* Logging */
 		ret = fc_trace_deinit();
-		if (!ret)
+		if (!ret) {
 			l_ctx.log_buffer_busy = false;
-		else
+			nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle,
+					      "trace");
+		} else {
 			mc_dev_err(ret, "failed to unregister log buffer");
+		}
 
 		/* Disable TEE clock */
 		mc_clock_disable();
@@ -1305,21 +1312,19 @@ int nq_start(void)
 	if (l_ctx.log_buffer_size) {
 		cpumask_t old_affinity = tee_set_affinity();
 
-#ifdef MC_FFA_FASTCALL
 		ret = ffa_share_trace_buffer(l_ctx.log_buffer,
 					     l_ctx.log_buffer_size,
-					     &trace_buffer);
+					     &l_ctx.trace_ffa_handle);
 		if (ret) {
 			tee_restore_affinity(old_affinity);
 			mc_dev_err(ret, "trace buffer FFA memory share failed");
 			goto err;
 		}
-#else
-		trace_buffer = l_ctx.log_buffer;
-#endif
+		trace_buffer = l_ctx.trace_ffa_handle;
 		ret = fc_trace_init(trace_buffer, l_ctx.log_buffer_size);
 		tee_restore_affinity(old_affinity);
 		if (!ret) {
+			l_ctx.log_buffer_busy = true;
 			ret = logging_start();
 			if (ret) {
 				mc_dev_err(ret, "logging start failed");
@@ -1330,11 +1335,13 @@ int nq_start(void)
 			logging_trace_level_init();
 
 			logging_run();
-			l_ctx.log_buffer_busy = true;
 			mc_dev_info("registered log buffer of size %d",
 				    l_ctx.log_buffer_size);
 		} else {
 			mc_dev_err(ret, "failed to register log buffer");
+			/* TEE rejected the buffer, release the share again */
+			nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle,
+					      "trace");
 			/* Ignore error */
 			ret = 0;
 		}
@@ -1407,6 +1414,21 @@ err:
 		free_irq(l_ctx.irq, NULL);
 		l_ctx.irq_requested = false;
 	}
+	if (l_ctx.log_buffer_busy) {
+		int cleanup_ret = fc_trace_deinit();
+
+		if (!cleanup_ret) {
+			l_ctx.log_buffer_busy = false;
+			nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle,
+					      "trace");
+		} else {
+			mc_dev_err(cleanup_ret,
+				   "failed to unregister log buffer");
+		}
+	}
+	nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle, "trace");
+	nq_reclaim_ffa_handle(&l_ctx.mci_ffa_handle, "MCI");
+	nq_reclaim_ffa_handle(&l_ctx.tee_sched_ffa_handle, "TEE status");
 	mc_clock_disable();
 	return ret;
 }
@@ -1445,6 +1467,17 @@ void nq_stop(void)
 	fc_vm_destroy();
 	fc_nsiq(0, 0);
 	fc_yield(0, 0, NULL);
+	if (l_ctx.log_buffer_busy) {
+		int ret = fc_trace_deinit();
+
+		if (!ret)
+			l_ctx.log_buffer_busy = false;
+		else
+			mc_dev_err(ret, "failed to unregister log buffer");
+	}
+	nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle, "trace");
+	nq_reclaim_ffa_handle(&l_ctx.mci_ffa_handle, "MCI");
+	nq_reclaim_ffa_handle(&l_ctx.tee_sched_ffa_handle, "TEE status");
 	mc_clock_disable();
 }
 
@@ -1452,30 +1485,38 @@ static ssize_t debug_tee_affinity_write(struct file *file,
 					const char __user *buffer,
 					size_t buffer_len, loff_t *x)
 {
-	long tee_affinity = 0;
+	unsigned long tee_affinity = 0;
+	cpumask_t new_affinity;
+	unsigned int cpu;
+	unsigned long flags;
 
 	/* Invalid data, nothing to do */
 	if (buffer_len < 1)
 		return -EINVAL;
 
-	if (kstrtol_from_user(buffer, buffer_len, 16, &tee_affinity))
+	if (kstrtoul_from_user(buffer, buffer_len, 16, &tee_affinity))
 		return -EINVAL;
 
 	if (!tee_affinity)
 		return -EINVAL;
 
-	mc_dev_devel("aff = 0x%lx, mask = 0x%lx",
-		     tee_affinity,
-		     l_ctx.default_affinity_mask);
-	tee_affinity &= l_ctx.default_affinity_mask;
-	if (!tee_affinity) {
+	cpumask_clear(&new_affinity);
+	for (cpu = 0; cpu < BITS_PER_LONG && cpu < nr_cpu_ids; cpu++) {
+		if ((tee_affinity >> cpu) & 1)
+			cpumask_set_cpu(cpu, &new_affinity);
+	}
+	cpumask_and(&new_affinity, &new_affinity,
+		    &l_ctx.default_affinity_mask);
+	if (cpumask_empty(&new_affinity)) {
 		mc_dev_devel("Can't have an empty affinity.");
 		mc_dev_devel("Restoring the default mask");
-		tee_affinity = l_ctx.default_affinity_mask;
+		cpumask_copy(&new_affinity, &l_ctx.default_affinity_mask);
 	}
 
-	mc_dev_devel("tee_affinity 0x%lx", tee_affinity);
-	atomic_set(&l_ctx.tee_affinity, tee_affinity);
+	mc_dev_devel("tee_affinity %*pbl", cpumask_pr_args(&new_affinity));
+	spin_lock_irqsave(&l_ctx.affinity_lock, flags);
+	cpumask_copy(&l_ctx.tee_affinity, &new_affinity);
+	spin_unlock_irqrestore(&l_ctx.affinity_lock, flags);
 
 	return buffer_len;
 }
@@ -1483,11 +1524,14 @@ static ssize_t debug_tee_affinity_write(struct file *file,
 static ssize_t debug_tee_affinity_read(struct file *file, char __user *buffer,
 				       size_t buffer_len, loff_t *ppos)
 {
-	char cpu_str[8];
+	cpumask_t affinity;
+	unsigned long mask;
+	char cpu_str[24];
 	int ret = 0;
 
-	ret = snprintf(cpu_str, sizeof(cpu_str), "%lx\n",
-		       get_tee_affinity());
+	get_tee_affinity(&affinity);
+	mask = cpumask_bits(&affinity)[0];
+	ret = snprintf(cpu_str, sizeof(cpu_str), "%lx\n", mask);
 	if (ret < 0)
 		return -EINVAL;
 
@@ -1513,23 +1557,6 @@ static ssize_t debug_tee_affinity_stats_read(struct file *file,
 	return simple_read_from_buffer(buffer, buffer_len, ppos,
 				       stats, ret);
 }
-
-#if defined(BIG_CORE_SWITCH_AFFINITY_MASK)
-void set_tee_worker_threads_on_big_core(bool big_core)
-{
-	mc_dev_devel("%s", big_core ? "big_affinity" : "default_affinity");
-
-	if (big_core) {
-		atomic_inc(&l_ctx.big_core_demand_cnt);
-		atomic_set(&l_ctx.tee_affinity, BIG_CORE_SWITCH_AFFINITY_MASK);
-	} else {
-		/* decrease state in case of several overlapping requests */
-		if (atomic_dec_if_positive(&l_ctx.big_core_demand_cnt) <= 0)
-			atomic_set(&l_ctx.tee_affinity,
-				   l_ctx.default_affinity_mask);
-	}
-}
-#endif
 
 static const struct file_operations mc_debug_tee_affinity_ops = {
 	.write = debug_tee_affinity_write,
@@ -1630,6 +1657,8 @@ static int mci_init(void)
 
 int nq_init(void)
 {
+	unsigned int cpu;
+	unsigned long default_mask;
 	int ret;
 
 	ret = mc_clock_init();
@@ -1661,14 +1690,26 @@ int nq_init(void)
 		goto err_mci;
 	}
 
-	#if defined(PLAT_DEFAULT_TEE_AFFINITY_MASK)
-	l_ctx.default_affinity_mask = PLAT_DEFAULT_TEE_AFFINITY_MASK;
-	#else
-	l_ctx.default_affinity_mask = (1 << nr_cpu_ids) - 1;
-	#endif
+	spin_lock_init(&l_ctx.affinity_lock);
+	cpumask_clear(&l_ctx.default_affinity_mask);
+#if defined(PLAT_DEFAULT_TEE_AFFINITY_MASK)
+	default_mask = PLAT_DEFAULT_TEE_AFFINITY_MASK;
+	for (cpu = 0; cpu < BITS_PER_LONG && cpu < nr_cpu_ids; cpu++) {
+		if ((default_mask >> cpu) & 1)
+			cpumask_set_cpu(cpu, &l_ctx.default_affinity_mask);
+	}
+#else
+	for (cpu = 0; cpu < nr_cpu_ids; cpu++)
+		cpumask_set_cpu(cpu, &l_ctx.default_affinity_mask);
+#endif
+	cpumask_and(&l_ctx.default_affinity_mask,
+		    &l_ctx.default_affinity_mask, cpu_possible_mask);
+	if (cpumask_empty(&l_ctx.default_affinity_mask))
+		cpumask_copy(&l_ctx.default_affinity_mask, cpu_possible_mask);
 
-	mc_dev_devel("Default affinity : %lx", l_ctx.default_affinity_mask);
-	atomic_set(&l_ctx.tee_affinity, l_ctx.default_affinity_mask);
+	mc_dev_devel("Default affinity : %*pbl",
+		     cpumask_pr_args(&l_ctx.default_affinity_mask));
+	cpumask_copy(&l_ctx.tee_affinity, &l_ctx.default_affinity_mask);
 	/* Create tee affinity debugfs entry */
 	debugfs_create_file("tee_affinity_mask", 0600, g_ctx.debug_dir, NULL,
 			    &mc_debug_tee_affinity_ops);
@@ -1677,7 +1718,7 @@ int nq_init(void)
 	return 0;
 
 err_mci:
-	logging_exit(l_ctx.log_buffer_busy);
+	logging_exit(false);
 err_logging:
 	mc_clock_exit();
 err_clock:
@@ -1686,20 +1727,38 @@ err_clock:
 
 void nq_exit(void)
 {
+	bool keep_trace;
+
+	nq_reclaim_ffa_handle(&l_ctx.trace_ffa_handle, "trace");
+	nq_reclaim_ffa_handle(&l_ctx.mci_ffa_handle, "MCI");
+	nq_reclaim_ffa_handle(&l_ctx.tee_sched_ffa_handle, "TEE status");
+
 	if (l_ctx.dump.off)
 		kfree(l_ctx.dump.buf);
 
-	if (l_ctx.mci)
-		free_pages((unsigned long)l_ctx.mci, l_ctx.mci_order);
-	if (l_ctx.tee_sched)
-		free_pages((unsigned long)l_ctx.tee_sched,
-			   l_ctx.tee_sched_order);
+	if (l_ctx.mci) {
+		if (l_ctx.mci_ffa_handle)
+			mc_dev_err(-EBUSY,
+				   "MCI still shared, not freeing pages");
+		else
+			free_pages((unsigned long)l_ctx.mci,
+				   l_ctx.mci_order);
+	}
+	if (l_ctx.tee_sched) {
+		if (l_ctx.tee_sched_ffa_handle)
+			mc_dev_err(-EBUSY,
+				   "TEE status still shared, not freeing pages");
+		else
+			free_pages((unsigned long)l_ctx.tee_sched,
+				   l_ctx.tee_sched_order);
+	}
 	l_ctx.mci = NULL;
 	l_ctx.mci_header = NULL;
 	l_ctx.tee_sched = NULL;
 	l_ctx.dump.buf = NULL;
 	l_ctx.dump.off = 0;
-	logging_exit(l_ctx.log_buffer_busy);
+	keep_trace = l_ctx.trace_ffa_handle != 0;
+	logging_exit(keep_trace);
 	mc_clock_exit();
 }
 
@@ -1707,26 +1766,26 @@ void nq_exit(void)
 int nq_cpu_off(unsigned int cpu)
 {
 	int err;
-	unsigned long tee_affinity = get_tee_affinity();
-	unsigned long new_affinity = tee_affinity & (~(1 << cpu));
-	cpumask_t old_affinity;
+	cpumask_t new_affinity, old_affinity;
 
-	mc_dev_devel("%s cpu %d tee_affinity = %lx new_affinity = %lx",
-		     __func__,
-		     cpu,
-		     tee_affinity,
-		     new_affinity);
+	get_tee_affinity(&new_affinity);
+	cpumask_clear_cpu(cpu, &new_affinity);
+	if (cpumask_empty(&new_affinity))
+		cpumask_copy(&new_affinity, &l_ctx.default_affinity_mask);
+
+	mc_dev_devel("%s cpu %d new_affinity = %*pbl",
+		     __func__, cpu, cpumask_pr_args(&new_affinity));
 
 #if KERNEL_VERSION(5, 3, 0) <= LINUX_VERSION_CODE
-	old_affinity = current->cpus_mask;
+	cpumask_copy(&old_affinity, &current->cpus_mask);
 #else
-	old_affinity = current->cpus_allowed;
+	cpumask_copy(&old_affinity, &current->cpus_allowed);
 #endif
 
 	/* No need to check the threads's affinity flags as this handle is
 	 * called by a kernel thread
 	 */
-	set_cpus_allowed_ptr(current, to_cpumask(&new_affinity));
+	set_cpus_allowed_ptr(current, &new_affinity);
 
 	err = fc_cpu_off();
 	set_cpus_allowed_ptr(current, &old_affinity);

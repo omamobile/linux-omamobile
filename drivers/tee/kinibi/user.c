@@ -20,14 +20,13 @@
 #include <linux/mm_types.h>	/* struct vm_area_struct */
 #include <linux/uaccess.h>
 
-#include "public/mc_user.h"
+#include <linux/mobicore_user.h>
 
 #include "main.h"
 #include "admin.h"	/* tee_object* */
 #include "mmu.h"	/* tee_mmu* */
 #include "client.h"
 #include "mcp.h"	/* mcp_get_version */
-#include "protocol.h"
 #include "user.h"
 
 /*
@@ -52,7 +51,7 @@ static int user_open(struct inode *inode, struct file *file)
 
 	/* Create client */
 	mc_dev_devel("from %s (%d)", current->comm, current->pid);
-	client = client_create(false, protocol_vm_id());
+	client = client_create(false, "");
 	if (!client)
 		return -ENOMEM;
 
@@ -424,9 +423,6 @@ static const struct file_operations mc_user_fops = {
 	.open = user_open,
 	.release = user_release,
 	.unlocked_ioctl = user_ioctl,
-#ifdef CONFIG_COMPAT
-	.compat_ioctl = user_ioctl,
-#endif
 };
 
 int mc_user_init(struct cdev *cdev)

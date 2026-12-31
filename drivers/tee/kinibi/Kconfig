@@ -2,6 +2,8 @@
 config KINIBI_MOBICORE
 	tristate "Trustonic Kinibi FF-A MobiCore TEE driver"
 	depends on ARM64 && OF && ARM_FFA_TRANSPORT
+	select CRYPTO
+	select CRYPTO_SHA256
 	help
 	  Driver for the Trustonic Kinibi TEE running as an FF-A secure
 	  partition (SP) under an SPMD/SPMC (ATF) or a hypervisor such as

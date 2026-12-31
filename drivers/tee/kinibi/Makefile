@@ -2,9 +2,7 @@
 #
 # Makefile for the Trustonic Kinibi FF-A MobiCore driver.
 #
-# The driver is a single module.  Both ffa.o (MC_FFA_FASTCALL) and
-# ffa_dummy.o are listed; platform.h enables MC_FFA_FASTCALL only when
-# CONFIG_ARM_FFA_TRANSPORT is reachable, and the unused file compiles empty.
+# The driver is a single module built only with the FF-A transport.
 
 ccflags-y += -DNDEBUG
 ccflags-y += -I$(src)
@@ -19,16 +17,12 @@ kinibi-mobicore-y := \
 	clock.o \
 	fastcall.o \
 	ffa.o \
-	ffa_dummy.o \
 	iwp.o \
 	logging.o \
 	main.o \
 	mcp.o \
 	mmu.o \
 	nq.o \
-	protocol.o \
-	protocol_be.o \
-	protocol_fe.o \
 	session.o \
 	teeclientapi.o \
 	user.o

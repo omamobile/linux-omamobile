@@ -92,20 +92,9 @@ int session_gp_open_session(struct tee_session *session,
 			    struct tee_mmu *ta_mmu,
 			    struct gp_operation *operation,
 			    struct gp_return *gp_ret);
-int session_gp_open_session_domu(struct tee_session *session,
-				 const struct mc_uuid_t *uuid,
-				 struct tee_mmu *ta_mmu,
-				 u64 started,
-				 struct interworld_session *iws,
-				 struct tee_mmu **mmus,
-				 struct gp_return *gp_ret);
 int session_gp_invoke_command(struct tee_session *session, u32 command_id,
 			      struct gp_operation *operation,
 			      struct gp_return *gp_ret);
-int session_gp_invoke_command_domu(struct tee_session *session,
-				   u64 started, struct interworld_session *iws,
-				   struct tee_mmu **mmus,
-				   struct gp_return *gp_ret);
 int session_gp_request_cancellation(u64 slot);
 
 int session_debug_structs(struct kasnprintf_buf *buf,

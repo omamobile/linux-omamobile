@@ -28,14 +28,7 @@
 #include "mmu_internal.h"
 #include "fastcall.h"
 #include "nq.h"
-#include "protocol.h"
-
-#ifdef MC_FFA_FASTCALL
 #include "ffa.h"
-#endif
-
-/* Unknown SMC Function Identifier (SMC Calling Convention) */
-#define UNKNOWN_SMC -1
 
 /* Use the arch_extension sec pseudo op before switching to secure world */
 #if defined(__GNUC__) && \
@@ -237,47 +230,7 @@ static inline int __smc(union fc_common *fc, const char *func)
 	if (++smc_log_index >= SMC_LOG_SIZE)
 		smc_log_index = 0;
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_fastcall(fc);
-#else
-	{
-		/* SMC expect values in x0-x7 */
-		register u64 reg0 __asm__("x0") = fc->in.cmd;
-		register u64 reg1 __asm__("x1") = fc->in.param[0];
-		register u64 reg2 __asm__("x2") = fc->in.param[1];
-		register u64 reg3 __asm__("x3") = fc->in.param[2];
-		register u64 reg4 __asm__("x4") = 0;
-		register u64 reg5 __asm__("x5") = 0;
-		register u64 reg6 __asm__("x6") = 0;
-		register u64 reg7 __asm__("x7") = 0;
-
-		/*
-		 * According to AARCH64 SMC Calling Convention (ARM DEN 0028A),
-		 * section 3.1: registers x8-x17 are unpredictable/scratch
-		 * registers.  So we have to make sure that the compiler does
-		 * not allocate any of those registers by letting him know that
-		 * the asm code might clobber them.
-		 */
-		__asm__ volatile (
-			"smc #0\n"
-			: "+r"(reg0), "+r"(reg1), "+r"(reg2), "+r"(reg3),
-			  "+r"(reg4), "+r"(reg5), "+r"(reg6), "+r"(reg7)
-			:
-			: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-			  "x16", "x17"
-		);
-
-		/* set response */
-		fc->out.resp     = reg0;
-		fc->out.ret      = reg1;
-		fc->out.param[0] = reg2;
-		fc->out.param[1] = reg3;
-
-		/* The TEE has not been loaded */
-		if (reg0 == UNKNOWN_SMC)
-			ret = -EIO;
-	}
-#endif /* !MC_FFA_FASTCALL */
 
 	if (ret) {
 		mc_dev_err(ret, "failed for %s", func);
@@ -434,13 +387,9 @@ int fc_yield(u32 session_id, u32 payload, struct fc_s_yield *resp)
 
 int fc_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag)
 {
-	int ret = 0;
+	int ret;
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_register_buffer(pages, mmu, tag);
-#else
-	mmu->handle = virt_to_phys(mmu->pmd_table.addr);
-#endif
 
 	if (ret)
 		mc_dev_err(ret, "sharing buffer, handle %llx",
@@ -449,17 +398,17 @@ int fc_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag)
 	return ret;
 }
 
-void fc_reclaim_buffer(struct tee_mmu *mmu)
+int fc_reclaim_buffer(struct tee_mmu *mmu)
 {
-	int ret = 0;
+	int ret;
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_reclaim_buffer(mmu);
-#endif
 
 	if (ret)
 		mc_dev_err(ret, "reclaiming buffer, handle %llx",
 			   mmu->handle);
+
+	return ret;
 }
 
 #ifdef MC_TEE_HOTPLUG

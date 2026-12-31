@@ -33,8 +33,8 @@
 #include <linux/sched/clock.h>	/* local_clock */
 #endif
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 
 #include "mci/mcimcp.h"
 #include "mci/mcifc.h"
@@ -45,7 +45,6 @@
 #include "main.h"
 #include "mmu.h"		/* MMU for ta and tci */
 #include "nq.h"
-#include "protocol_common.h"
 #include "mcp.h"
 
 /* respond timeout for MCP notification, in secs */
@@ -132,8 +131,10 @@ static inline void mark_mcp_dead(void)
 	l_ctx.mcp_dead = true;
 	complete(&l_ctx.mcp_session.completion);
 	/* Signal all potential waiters that SWd is going away */
+	mutex_lock(&l_ctx.sessions_lock);
 	list_for_each_entry(session, &l_ctx.sessions, list)
 		complete(&session->completion);
+	mutex_unlock(&l_ctx.sessions_lock);
 }
 
 static int tee_stop_notifier_fn(struct notifier_block *nb, unsigned long event,
@@ -176,12 +177,6 @@ int mcp_wait(struct mcp_session *session, s32 timeout)
 	int ret = 0;
 
 	mutex_lock(&session->notif_wait_lock);
-	if (protocol_is_fe()) {
-		ret = protocol_mc_wait(session, timeout);
-		mutex_unlock(&session->notif_wait_lock);
-		return ret;
-	}
-
 	if (l_ctx.mcp_dead) {
 		ret = -EHOSTUNREACH;
 		goto end;
@@ -261,9 +256,6 @@ end:
 
 int mcp_get_err(struct mcp_session *session, s32 *err)
 {
-	if (protocol_is_fe())
-		return protocol_mc_get_err(session, err);
-
 	mutex_lock(&session->exit_code_lock);
 	*err = session->exit_code;
 	mutex_unlock(&session->exit_code_lock);
@@ -448,9 +440,6 @@ static inline int __mcp_get_version(struct mc_version_info *version_info)
 	u32 version;
 	int ret;
 
-	if (protocol_is_fe())
-		return protocol_mc_get_version(version_info);
-
 	version = MC_VERSION(MCDRVMODULEAPI_VERSION_MAJOR,
 			     MCDRVMODULEAPI_VERSION_MINOR);
 
@@ -462,6 +451,7 @@ static inline int __mcp_get_version(struct mc_version_info *version_info)
 
 	memcpy(version_info, &cmd.rsp_get_version.version_info,
 	       sizeof(*version_info));
+	version_info->product_id[MC_PRODUCT_ID_LEN - 1] = '\0';
 	/*
 	 * The CMP version is meaningless in this case, and is replaced
 	 * by the driver's own version.
@@ -508,19 +498,6 @@ int mcp_open_session(struct mcp_session *session, struct mcp_open_info *info,
 	struct mcp_buffer_map map;
 	union mcp_message cmd;
 	int ret;
-
-	if (protocol_is_fe()) {
-		ret = protocol_mc_open_session(session, info);
-
-		if (ret)
-			return ret;
-
-		/* Add to list of sessions */
-		mutex_lock(&l_ctx.sessions_lock);
-		list_add_tail(&session->list, &l_ctx.sessions);
-		mutex_unlock(&l_ctx.sessions_lock);
-		return 0;
-	}
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.cmd_header.cmd_id = MC_MCP_CMD_OPEN_SESSION;
@@ -591,17 +568,13 @@ int mcp_close_session(struct mcp_session *session)
 	/* ret's value is always set, but some compilers complain */
 	int ret = -ENXIO;
 
-	if (protocol_is_fe()) {
-		ret = protocol_mc_close_session(session);
-	} else {
-		/* Signal a potential waiter that SWd session is going away */
-		complete(&session->completion);
-		/* Send MCP command */
-		memset(&cmd, 0, sizeof(cmd));
-		cmd.cmd_header.cmd_id = MC_MCP_CMD_CLOSE_SESSION;
-		cmd.cmd_close.session_id = session->sid;
-		ret = mcp_cmd(&cmd, cmd.cmd_close.session_id, NULL, NULL);
-	}
+	/* Signal a potential waiter that SWd session is going away */
+	complete(&session->completion);
+	/* Send MCP command */
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.cmd_header.cmd_id = MC_MCP_CMD_CLOSE_SESSION;
+	cmd.cmd_close.session_id = session->sid;
+	ret = mcp_cmd(&cmd, cmd.cmd_close.session_id, NULL, NULL);
 
 	mutex_lock(&l_ctx.sessions_lock);
 	if (!ret) {
@@ -636,9 +609,6 @@ int mcp_map(u32 session_id, struct tee_mmu *mmu, u32 *sva)
 	union mcp_message cmd;
 	int ret;
 
-	if (protocol_is_fe())
-		return protocol_mc_map(session_id, mmu, sva);
-
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.cmd_header.cmd_id = MC_MCP_CMD_MAP;
 	cmd.cmd_map.session_id = session_id;
@@ -661,9 +631,6 @@ int mcp_unmap(u32 session_id, const struct mcp_buffer_map *map)
 {
 	union mcp_message cmd;
 	int ret;
-
-	if (protocol_is_fe())
-		return protocol_mc_unmap(session_id, map);
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.cmd_header.cmd_id = MC_MCP_CMD_UNMAP;
@@ -688,18 +655,15 @@ int mcp_notify(struct mcp_session *session)
 	else
 		mc_dev_devel("notify session %x", session->sid);
 
-	if (protocol_is_fe())
-		return protocol_mc_notify(session);
-
 	/* Put notif_count as payload for debug purpose */
 	return nq_session_notify(&session->nq_session, session->sid,
 				 ++session->notif_count);
 }
 
+/* Must be called with l_ctx.sessions_lock held */
 static inline void session_notif_handler(struct mcp_session *session, u32 id,
 					 u32 payload)
 {
-	mutex_lock(&l_ctx.sessions_lock);
 	mc_dev_devel("MCP notif from session %x exit code %d state %d",
 		     id, payload, session ? session->state : -1);
 	if (session) {
@@ -716,15 +680,6 @@ static inline void session_notif_handler(struct mcp_session *session, u32 id,
 
 		/* Unblock waiter */
 		complete(&session->completion);
-	}
-	mutex_unlock(&l_ctx.sessions_lock);
-
-	/* Unknown session, probably being started */
-	if (!session) {
-		mutex_lock(&l_ctx.unexp_notif_mutex);
-		l_ctx.unexp_notif.session_id = id;
-		l_ctx.unexp_notif.payload = payload;
-		mutex_unlock(&l_ctx.unexp_notif_mutex);
 	}
 }
 
@@ -745,10 +700,16 @@ static void mcp_notif_handler(u32 id, u32 payload)
 				break;
 			}
 		}
+		session_notif_handler(session, id, payload);
 		mutex_unlock(&l_ctx.sessions_lock);
 
-		/* session is NULL if id not found */
-		session_notif_handler(session, id, payload);
+		/* Unknown session, probably being started */
+		if (!session) {
+			mutex_lock(&l_ctx.unexp_notif_mutex);
+			l_ctx.unexp_notif.session_id = id;
+			l_ctx.unexp_notif.payload = payload;
+			mutex_unlock(&l_ctx.unexp_notif_mutex);
+		}
 	}
 }
 

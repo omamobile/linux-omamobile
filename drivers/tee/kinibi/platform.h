@@ -17,7 +17,6 @@
 #define MC_DRV_PLATFORM_H
 
 #include <linux/version.h> /* KERNEL_VERSION */
-#include <linux/kconfig.h> /* IS_REACHABLE */
 
 /* TEE Interrupt define in Device Tree
  * please check in kernel source code :
@@ -26,12 +25,8 @@
 
 //#define MC_TEE_HOTPLUG
 
-/* ARM FFA protocol support */
-#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE
-#if IS_REACHABLE(CONFIG_ARM_FFA_TRANSPORT)
+/* ARM FFA protocol support: Kconfig requires ARM_FFA_TRANSPORT */
 #define MC_FFA_FASTCALL
-#endif /* CONFIG_ARM_FFA_TRANSPORT */
-#endif /* KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE */
 
 /* Probe TEE driver even if node not defined in Device Tree */
 #define MC_PROBE_WITHOUT_DEVICE_TREE

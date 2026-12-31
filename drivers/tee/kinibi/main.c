@@ -22,8 +22,8 @@
 #include <linux/reboot.h>
 #include <linux/suspend.h>
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"		/* MC_ADMIN_DEVNODE */
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>		/* MC_ADMIN_DEVNODE */
 
 #include "platform.h"			/* MC_PM_RUNTIME */
 #include "main.h"
@@ -32,7 +32,6 @@
 #include "iwp.h"
 #include "mcp.h"
 #include "nq.h"
-#include "protocol.h"
 #include "client.h"
 #include "build_tag.h"
 #include "ffa.h"
@@ -72,10 +71,7 @@ static struct {
 	bool admin_ready;
 	bool user_ready;
 	bool started;
-	bool protocol_ready;
-#ifdef MC_FFA_FASTCALL
 	bool ffa_registered;
-#endif
 	/* TEE start return code mutex */
 	struct mutex start_mutex;
 	/* TEE start return code
@@ -396,23 +392,6 @@ static inline int check_version(void)
 	return 0;
 }
 
-static int mobicore_start_fe(void)
-{
-	mutex_lock(&main_ctx.start_mutex);
-	if (main_ctx.start_ret != TEE_START_NOT_TRIGGERED)
-		goto end;
-
-	/* Must be called before creating the user device node to avoid race */
-	main_ctx.start_ret = check_version();
-	if (main_ctx.start_ret)
-		goto end;
-
-	main_ctx.start_ret = device_user_init();
-end:
-	mutex_unlock(&main_ctx.start_mutex);
-	return main_ctx.start_ret;
-}
-
 static int mobicore_start(void)
 {
 	int ret;
@@ -467,12 +446,6 @@ static int mobicore_start(void)
 #endif
 #endif
 
-	ret = protocol_start();
-	if (ret) {
-		mc_dev_err(ret, "protocol start failed");
-		goto err_protocol;
-	}
-
 	ret = device_user_init();
 	if (ret)
 		goto err_device_user;
@@ -482,8 +455,6 @@ static int mobicore_start(void)
 	goto got_ret;
 
 err_device_user:
-	protocol_stop();
-err_protocol:
 #ifdef MC_PM_RUNTIME
 	unregister_reboot_notifier(&main_ctx.reboot_notifier);
 	unregister_pm_notifier(&main_ctx.pm_notifier);
@@ -511,17 +482,14 @@ static void mobicore_stop(void)
 	main_ctx.start_ret = TEE_START_NOT_TRIGGERED;
 	if (main_ctx.user_ready)
 		device_user_exit();
-	protocol_stop();
 
-	if (!protocol_is_fe()) {
 #ifdef MC_PM_RUNTIME
-		unregister_reboot_notifier(&main_ctx.reboot_notifier);
-		unregister_pm_notifier(&main_ctx.pm_notifier);
+	unregister_reboot_notifier(&main_ctx.reboot_notifier);
+	unregister_pm_notifier(&main_ctx.pm_notifier);
 #endif
-		iwp_stop();
-		mcp_stop();
-		nq_stop();
-	}
+	iwp_stop();
+	mcp_stop();
+	nq_stop();
 }
 
 int mc_wait_tee_start(void)
@@ -620,10 +588,6 @@ static void mobicore_release_all(void)
 	if (main_ctx.started)
 		mobicore_stop();
 
-	if (main_ctx.protocol_ready) {
-		protocol_exit();
-		main_ctx.protocol_ready = false;
-	}
 	if (main_ctx.admin_ready)
 		device_admin_exit();
 	if (main_ctx.common_ready) {
@@ -670,7 +634,6 @@ static int mobicore_probe(struct platform_device *pdev)
 		return 0;
 	}
 
-#ifdef MC_FFA_FASTCALL
 	ret = ffa_module_probe();
 	if (ret) {
 		if (ret == -EPROBE_DEFER) {
@@ -687,7 +650,6 @@ static int mobicore_probe(struct platform_device *pdev)
 		main_ctx.pdev = NULL;
 		return ret;
 	}
-#endif
 
 	/* Make sure we can create debugfs entries */
 	g_ctx.debug_dir = debugfs_create_dir("trustonic_tee", NULL);
@@ -739,23 +701,14 @@ static int mobicore_probe(struct platform_device *pdev)
 		goto err;
 	main_ctx.common_ready = true;
 
-	if (!protocol_is_fe()) {
-		/* Admin dev is for the daemon to communicate with the driver */
-		ret = device_admin_init();
-		if (ret)
-			goto err;
-
-		ret = mobicore_start();
-		if (ret)
-			goto err;
-	}
-
-	ret = protocol_init();
-	if (ret) {
-		mc_dev_err(ret, "protocol init failed");
+	/* Admin dev is for the daemon to communicate with the driver */
+	ret = device_admin_init();
+	if (ret)
 		goto err;
-	}
-	main_ctx.protocol_ready = true;
+
+	ret = mobicore_start();
+	if (ret)
+		goto err;
 
 	mc_dev_info("ready: /dev/%s, /dev/%s", MC_ADMIN_DEVNODE,
 		    MC_USER_DEVNODE);
@@ -830,27 +783,16 @@ static int __init mobicore_init(void)
 		ret = of_property_read_u32(node, "trustonic,real-drv", &g_ctx.real_drv);
 		of_node_put(node);
 		if (!ret && g_ctx.real_drv) {
-#ifdef MC_FFA_FASTCALL
 			ret = ffa_register_module();
 			if (ret) {
 				mc_dev_err(ret, "FFA init failed");
 				return ret;
 			}
 			main_ctx.ffa_registered = true;
-#endif
 		}
 	} else {
 		main_ctx.use_platform_driver = false;
 		g_ctx.real_drv = 0;
-	}
-
-	ret = protocol_early_init(mobicore_probe_not_of, mobicore_start_fe);
-	if (ret) {
-		if (ret == 1) {
-			mc_dev_devel("delayed init reported");
-			return 0;
-		}
-		goto err_ffa;
 	}
 
 	if (main_ctx.use_platform_driver) {
@@ -871,12 +813,10 @@ static int __init mobicore_init(void)
 	return 0;
 
 err_ffa:
-#ifdef MC_FFA_FASTCALL
 	if (main_ctx.ffa_registered) {
 		ffa_unregister_module();
 		main_ctx.ffa_registered = false;
 	}
-#endif
 	return ret;
 }
 
@@ -886,22 +826,13 @@ static void __exit mobicore_exit(void)
 		/* ->remove() tears down everything the probe created */
 		platform_driver_unregister(&mc_plat_driver);
 	} else {
-#ifndef MC_PROBE_WITHOUT_DEVICE_TREE
-		/* if !MC_PROBE_WITHOUT_DEVICE_TREE then
-		 * not in DeviceTree means no clean required, just return.
-		 */
-		if (!main_ctx.ffa_registered)
-			return;
-#endif
 		mobicore_release_all();
 	}
 
-#ifdef MC_FFA_FASTCALL
 	if (main_ctx.ffa_registered) {
 		ffa_unregister_module();
 		main_ctx.ffa_registered = false;
 	}
-#endif
 }
 
 module_init(mobicore_init);

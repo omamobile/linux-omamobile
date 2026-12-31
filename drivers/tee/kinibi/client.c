@@ -26,8 +26,8 @@
 #include <net/sock.h>		/* sockfd_lookup */
 #include <linux/file.h>		/* fput */
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 
 #include "main.h"
 #include "mmu.h"
@@ -89,7 +89,7 @@ struct cwsm {
 /*
  * Returns true if client is a kernel object.
  */
-static inline bool client_is_kernel(struct tee_client *client)
+bool client_is_kernel(struct tee_client *client)
 {
 	return !client->pid;
 }
@@ -846,42 +846,6 @@ end:
 	return ret;
 }
 
-int client_gp_open_session_domu(struct tee_client *client,
-				const struct mc_uuid_t *uuid,
-				struct tee_mmu *ta_mmu,
-				u64 started,
-				struct interworld_session *iws,
-				struct tee_mmu **mmus,
-				struct gp_return *gp_ret)
-{
-	struct tee_session *session = NULL;
-	int ret = 0;
-
-	/* Don't pass NULL for identity as it would make a MC session */
-	session = session_create(client, ERR_PTR(-ENOENT));
-	if (IS_ERR(session))
-		return iwp_set_ret(PTR_ERR(session), gp_ret);
-
-	/* Open session */
-	ret = session_gp_open_session_domu(session, uuid, ta_mmu, started, iws,
-					   mmus, gp_ret);
-	if (ret)
-		goto end;
-
-	mutex_lock(&client->sessions_lock);
-	/* Add session to client */
-	list_add_tail(&session->list, &client->sessions);
-	mutex_unlock(&client->sessions_lock);
-
-end:
-	if (ret)
-		session_put(session);
-
-	mc_dev_devel("gp session %x, exit with %d",
-		     session->iwp_session.sid, ret);
-	return ret;
-}
-
 int client_gp_close_session(struct tee_client *client, u32 session_id)
 {
 	struct tee_session *session = NULL, *candidate;
@@ -926,26 +890,6 @@ int client_gp_invoke_command(struct tee_client *client, u32 session_id,
 		return iwp_set_ret(-ENXIO, gp_ret);
 
 	ret = session_gp_invoke_command(session, command_id, operation, gp_ret);
-
-	/* Put session */
-	session_put(session);
-	return ret;
-}
-
-int client_gp_invoke_command_domu(struct tee_client *client, u32 session_id,
-				  u64 started, struct interworld_session *iws,
-				  struct tee_mmu **mmus,
-				  struct gp_return *gp_ret)
-{
-	struct tee_session *session;
-	int ret = 0;
-
-	session = client_get_session(client, session_id);
-	if (!session)
-		return iwp_set_ret(-ENXIO, gp_ret);
-
-	ret = session_gp_invoke_command_domu(session, started, iws, mmus,
-					     gp_ret);
 
 	/* Put session */
 	session_put(session);

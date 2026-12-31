@@ -20,6 +20,7 @@
 #define MCDRVMODULEAPI_VERSION_MINOR 0
 
 #include <linux/types.h>
+#include <linux/ioctl.h>
 
 #ifndef __KERNEL__
 #define BIT(n)				(1 << (n))
@@ -72,10 +73,10 @@ struct mc_identity {
 	enum mc_login_type	login_type;
 	union {
 		__u8		login_data[16];
-		gid_t		gid;		/* Requested group id */
+		__u32		gid;		/* Requested group id */
 		struct {
-			uid_t	euid;
-			uid_t	ruid;
+			__u32	euid;
+			__u32	ruid;
 		} uid;
 	};
 };

@@ -19,7 +19,7 @@
 #include <linux/list.h>
 #include <linux/sched.h>	/* TASK_COMM_LEN */
 
-#include "public/mc_user.h"	/* many types */
+#include <linux/mobicore_user.h>	/* many types */
 #include "main.h"		/* kasnprintf_buf */
 
 struct tee_client;
@@ -31,6 +31,7 @@ struct interworld_session;
 struct tee_client *client_create(bool is_from_kernel, const char *vm_id);
 void client_get(struct tee_client *client);
 int client_put(struct tee_client *client);
+bool client_is_kernel(struct tee_client *client);
 bool client_has_sessions(struct tee_client *client);
 void client_close(struct tee_client *client);
 void client_cleanup(void);
@@ -72,22 +73,11 @@ int client_gp_open_session(struct tee_client *client,
 			   const struct mc_identity *identity,
 			   struct gp_return *gp_ret,
 			   u32 *session_id);
-int client_gp_open_session_domu(struct tee_client *client,
-				const struct mc_uuid_t *uuid,
-				struct tee_mmu *ta_mmu,
-				u64 started,
-				struct interworld_session *iws,
-				struct tee_mmu **mmus,
-				struct gp_return *gp_ret);
 int client_gp_close_session(struct tee_client *client, u32 session_id);
 int client_gp_invoke_command(struct tee_client *client, u32 session_id,
 			     u32 command_id,
 			     struct gp_operation *operation,
 			     struct gp_return *gp_ret);
-int client_gp_invoke_command_domu(struct tee_client *client, u32 session_id,
-				  u64 started, struct interworld_session *iws,
-				  struct tee_mmu **mmus,
-				  struct gp_return *gp_ret);
 void client_gp_request_cancellation(struct tee_client *client, u64 started);
 
 /* GP internal */

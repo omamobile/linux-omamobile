@@ -21,13 +21,12 @@
 #include <linux/list.h>
 #include <linux/vmalloc.h>
 
-#include "public/mc_user.h"
-#include "public/mc_admin.h"
+#include <linux/mobicore_user.h>
+#include <linux/mobicore_admin.h>
 #include "public/mobicore_driver_api.h"
 
 #include "main.h"
 #include "client.h"
-#include "protocol.h"
 
 static enum mc_result convert(int err)
 {
@@ -132,7 +131,7 @@ enum mc_result mc_open_device(u32 device_id)
 	}
 
 	if (!open_count)
-		client = client_create(true, protocol_vm_id());
+		client = client_create(true, "");
 
 	if (client) {
 		open_count++;

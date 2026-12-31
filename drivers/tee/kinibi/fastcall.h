@@ -50,7 +50,7 @@ int fc_yield(u32 session_id, u32 payload, struct fc_s_yield *resp);
 int fc_cpu_off(void);
 
 int fc_register_buffer(struct page **pages, struct tee_mmu *mmu, u64 tag);
-void fc_reclaim_buffer(struct tee_mmu *mmu);
+int fc_reclaim_buffer(struct tee_mmu *mmu);
 
 int mc_fastcall_debug_smclog(struct kasnprintf_buf *buf);
 

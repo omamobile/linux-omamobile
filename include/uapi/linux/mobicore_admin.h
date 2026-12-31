@@ -17,6 +17,8 @@
 #define MC_ADMIN_IOCTL_H
 
 #include <linux/types.h>
+#include <linux/ioctl.h>
+#include <linux/mobicore_user.h>
 
 #ifdef __cplusplus
 extern "C" {

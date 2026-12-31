@@ -15,7 +15,7 @@
 #ifndef MOBICORE_DRIVER_API_H
 #define MOBICORE_DRIVER_API_H
 
-#include "mc_user.h"
+#include <linux/mobicore_user.h>
 
 #define __MC_CLIENT_LIB_API
 

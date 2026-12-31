@@ -351,12 +351,15 @@ struct mtk_apu_dev {
 	spinlock_t reg_lock;
 	/* serializes IPI mailbox sends */
 	struct mutex send_lock;
-	/* serializes power/boot state transitions */
+	/* protects power/boot state transitions */
 	struct mutex state_lock;
+	/* protects fw_ver between the INIT IRQ and debugfs/boot */
+	struct mutex fw_ver_lock;
 	/* protects mem_allocs */
 	struct mutex mem_lock;
 	struct list_head mem_allocs;
 	u32 next_handle;
+	bool mbox_irq_requested;
 
 	bool powered;
 	bool booted;

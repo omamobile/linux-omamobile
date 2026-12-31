@@ -88,7 +88,8 @@ static void mtk_apu_dump_state(struct mtk_apu_dev *apu, const char *why)
 	u32 inbox[APU_MBOX_HDR_SLOTS], outbox[APU_MBOX_HDR_SLOTS];
 	int i;
 
-	if (!apu->powered)
+	lockdep_assert_held(&apu->state_lock);
+	if (!READ_ONCE(apu->powered))
 		return;
 
 	for (i = 0; i < APU_MBOX_HDR_SLOTS; i++) {
@@ -163,21 +164,22 @@ static int mtk_apu_power_locked(struct mtk_apu_dev *apu, bool on)
 	int ret;
 
 	lockdep_assert_held(&apu->state_lock);
-	if (on == apu->powered)
+	if (on == READ_ONCE(apu->powered))
 		return 0;
 
+	mutex_lock(&apu->send_lock);
 	if (on) {
 		ret = pm_runtime_get_sync(apu->power_dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(apu->power_dev);
-			return ret;
+			goto err_unlock;
 		}
 		if (apu->iommu_dev) {
 			ret = pm_runtime_get_sync(apu->iommu_dev);
 			if (ret < 0) {
 				pm_runtime_put_noidle(apu->iommu_dev);
 				pm_runtime_put_sync(apu->power_dev);
-				return ret;
+				goto err_unlock;
 			}
 		}
 
@@ -222,37 +224,53 @@ static int mtk_apu_power_locked(struct mtk_apu_dev *apu, bool on)
 			}
 		}
 
-		apu->powered = true;
+		WRITE_ONCE(apu->powered, true);
 		mtk_apu_mbox_hw_init(apu);
 		/* Stock sw_logger_config_init() clears these shared pointers. */
 		writel(0, apu->apu_mbox + APU_MBOX_LOG_W_PTR);
 		writel(0, apu->apu_mbox + APU_MBOX_LOG_R_PTR);
 		writel(0, apu->apu_mbox + APU_MBOX_LOG_OV_FLG);
-	} else {
-		/*
-		 * Normal MP power-off does not use ATF STOP_MP: op12 only writes
-		 * runstall when the APU WDT register equals 1 (WDT timeout path),
-		 * and its one-shot guard cannot be re-armed.  Let firmware
-		 * deep-idle and drop APU top power via runtime PM, matching the
-		 * vendor MT6878 MP path.
-		 */
-		apu->booted = false;
-		if (apu->powered)
-			mtk_apu_mbox_hw_exit(apu);
-		apu->powered = false;
-		if (apu->iommu_dev)
-			pm_runtime_put_sync(apu->iommu_dev);
-		ret = pm_runtime_put_sync(apu->power_dev);
-		if (ret < 0)
-			dev_warn(apu->dev,
-				 "APU top power-off failed (%d)\n", ret);
+		if (apu->ce_exp_irq > 0)
+			mtk_apu_rv_smc(apu,
+				       MTK_APUSYS_KERNEL_OP_APUSYS_CE_MASK_INIT,
+				       0, true);
+		mutex_unlock(&apu->send_lock);
+		return 0;
 	}
+
+	/*
+	 * Normal MP power-off does not use ATF STOP_MP: op12 only writes
+	 * runstall when the APU WDT register equals 1 (WDT timeout path),
+	 * and its one-shot guard cannot be re-armed.  Let firmware
+	 * deep-idle and drop APU top power via runtime PM, matching the
+	 * vendor MT6878 MP path.
+	 *
+	 * Serialize with IPI senders under send_lock, then drop it before
+	 * synchronize_irq() because a mailbox handler may itself send an IPI.
+	 */
+	WRITE_ONCE(apu->booted, false);
+	WRITE_ONCE(apu->powered, false);
+	mutex_unlock(&apu->send_lock);
+
+	if (apu->mbox_irq_requested)
+		synchronize_irq(apu->mbox0_irq);
+	mtk_apu_mbox_hw_exit(apu);
+	if (apu->iommu_dev)
+		pm_runtime_put_sync(apu->iommu_dev);
+	ret = pm_runtime_put_sync(apu->power_dev);
+	if (ret < 0)
+		dev_warn(apu->dev, "APU top power-off failed (%d)\n", ret);
 	return 0;
+
+err_unlock:
+	mutex_unlock(&apu->send_lock);
+	return ret;
 
 err_put_iommu:
 	if (apu->iommu_dev)
 		pm_runtime_put_sync(apu->iommu_dev);
 	pm_runtime_put_sync(apu->power_dev);
+	mutex_unlock(&apu->send_lock);
 	return ret;
 }
 
@@ -340,15 +358,25 @@ static void mtk_apu_config_publish(struct mtk_apu_dev *apu)
 	writel((u32)apu->conf_da, apu->apu_mbox + APU_MBOX_HOST_CONFIG_ADDR);
 }
 
+static void mtk_apu_get_fw_ver(struct mtk_apu_dev *apu, char *buf, size_t size)
+{
+	mutex_lock(&apu->fw_ver_lock);
+	strscpy(buf, apu->fw_ver, size);
+	mutex_unlock(&apu->fw_ver_lock);
+}
+
 static int mtk_apu_wait_fw_ready(struct mtk_apu_dev *apu, u32 timeout_ms)
 {
+	char fw_ver[APU_FW_VER_LEN];
 	long ret;
 
-	apu->run_signaled = false;
+	WRITE_ONCE(apu->run_signaled, false);
+	mutex_lock(&apu->fw_ver_lock);
 	apu->fw_ver[0] = '\0';
+	mutex_unlock(&apu->fw_ver_lock);
 
 	ret = wait_event_interruptible_timeout(apu->run_wq,
-					       apu->run_signaled,
+					       READ_ONCE(apu->run_signaled),
 					       msecs_to_jiffies(timeout_ms));
 	if (ret == 0) {
 		dev_err(apu->dev, "APU RV33 boot timeout (%u ms)\n",
@@ -361,8 +389,9 @@ static int mtk_apu_wait_fw_ready(struct mtk_apu_dev *apu, u32 timeout_ms)
 	if (ret < 0)
 		return ret;
 
+	mtk_apu_get_fw_ver(apu, fw_ver, sizeof(fw_ver));
 	dev_info(apu->dev, "APU RV33 booted, firmware version: %s\n",
-		 apu->fw_ver[0] ? apu->fw_ver : "(empty)");
+		 fw_ver[0] ? fw_ver : "(empty)");
 	return 0;
 }
 
@@ -519,15 +548,22 @@ static irqreturn_t mtk_apu_wdt_thread(int irq, void *data)
 
 	/* Mask the line before clearing so a stuck WDT cannot storm. */
 	disable_irq_nosync(irq);
+	mutex_lock(&apu->state_lock);
 	dev_err(apu->dev,
 		"APU watchdog IRQ fired: firmware hung? masking WDT IRQ and clearing via SMC (reboot to recover)\n");
-	mtk_apu_dump_state(apu, "wdt irq");
-	mtk_apu_rv_smc(apu, MTK_APUSYS_KERNEL_OP_APUSYS_RV_CG_GATING, 0, true);
-	mtk_apu_rv_smc(apu, MTK_APUSYS_KERNEL_OP_APUSYS_RV_DISABLE_WDT_ISR, 0,
-		       true);
-	mtk_apu_rv_smc(apu, MTK_APUSYS_KERNEL_OP_APUSYS_RV_CLEAR_WDT_ISR, 0,
-		       true);
-	apu->booted = false;
+	if (READ_ONCE(apu->powered)) {
+		mtk_apu_dump_state(apu, "wdt irq");
+		mtk_apu_rv_smc(apu, MTK_APUSYS_KERNEL_OP_APUSYS_RV_CG_GATING,
+			       0, true);
+		mtk_apu_rv_smc(apu,
+			       MTK_APUSYS_KERNEL_OP_APUSYS_RV_DISABLE_WDT_ISR,
+			       0, true);
+		mtk_apu_rv_smc(apu,
+			       MTK_APUSYS_KERNEL_OP_APUSYS_RV_CLEAR_WDT_ISR,
+			       0, true);
+		WRITE_ONCE(apu->booted, false);
+	}
+	mutex_unlock(&apu->state_lock);
 	return IRQ_HANDLED;
 }
 
@@ -538,6 +574,11 @@ static irqreturn_t mtk_apu_ce_exp_handler(int irq, void *data)
 
 	disable_irq_nosync(irq);
 	dev_warn(apu->dev, "APU CE exception IRQ %d; dumping CE state\n", irq);
+	mutex_lock(&apu->state_lock);
+	if (!READ_ONCE(apu->powered)) {
+		mutex_unlock(&apu->state_lock);
+		return IRQ_HANDLED;
+	}
 	ret = mtk_apu_rv_smc(apu,
 			     MTK_APUSYS_KERNEL_OP_APUSYS_CE_DEBUG_REGDUMP,
 			     0, true);
@@ -547,6 +588,7 @@ static irqreturn_t mtk_apu_ce_exp_handler(int irq, void *data)
 			     true);
 	if (ret)
 		dev_warn(apu->dev, "CE regdump SMC failed: %d\n", ret);
+	mutex_unlock(&apu->state_lock);
 	return IRQ_HANDLED;
 }
 
@@ -865,15 +907,17 @@ static const struct file_operations mtk_apu_fops = {
 static int mtk_apu_dbg_info(struct seq_file *s, void *data)
 {
 	struct mtk_apu_dev *apu = s->private;
+	char fw_ver[APU_FW_VER_LEN];
 	u32 mdla_ver = 0, mdla_cores = 0;
 	bool mdla_ready = false;
 
+	mtk_apu_get_fw_ver(apu, fw_ver, sizeof(fw_ver));
 	seq_puts(s, "driver: mtk_apusys initial port\n");
 	seq_printf(s, "powered: %s booted: %s mailbox_ready: %s rpmsg_ready: %s\n",
 		   str_yes_no(apu->powered), str_yes_no(apu->booted),
 		   str_yes_no(apu->powered), str_yes_no(apu->rpmsg_ready));
 	seq_printf(s, "firmware_version: %s\n",
-		   apu->fw_ver[0] ? apu->fw_ver : "(not booted)");
+		   fw_ver[0] ? fw_ver : "(not booted)");
 	seq_printf(s, "staged_firmware: valid=%s size=%llu magic=0x%llx segs=%u\n",
 		   str_yes_no(apu->fw.valid), apu->fw.size, apu->fw.magic,
 		   apu->fw.segments);
@@ -953,9 +997,11 @@ static int mtk_apu_dbg_mem(struct seq_file *s, void *data)
 static int mtk_apu_dbg_simple_show(struct seq_file *s, void *data)
 {
 	struct mtk_apu_dev *apu = s->private;
+	char fw_ver[APU_FW_VER_LEN];
 
-	seq_printf(s, "powered=%d booted=%d fw_ver=%s\n", apu->powered,
-		   apu->booted, apu->fw_ver[0] ? apu->fw_ver : "(none)");
+	mtk_apu_get_fw_ver(apu, fw_ver, sizeof(fw_ver));
+	seq_printf(s, "powered=%d booted=%d fw_ver=%s\n", READ_ONCE(apu->powered),
+		   READ_ONCE(apu->booted), fw_ver[0] ? fw_ver : "(none)");
 	return 0;
 }
 
@@ -1077,7 +1123,9 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	apu->pdev = pdev;
 	platform_set_drvdata(pdev, apu);
 	spin_lock_init(&apu->reg_lock);
+	mutex_init(&apu->send_lock);
 	mutex_init(&apu->state_lock);
+	mutex_init(&apu->fw_ver_lock);
 	mutex_init(&apu->mem_lock);
 	INIT_LIST_HEAD(&apu->mem_allocs);
 	apu->next_handle = 0;
@@ -1135,8 +1183,10 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	if (np) {
 		ppdev = of_find_device_by_node(np);
 		of_node_put(np);
-		if (!ppdev)
+		if (!ppdev) {
+			put_device(apu->power_dev);
 			return -EPROBE_DEFER;
+		}
 		apu->iommu_dev = &ppdev->dev;
 	}
 
@@ -1154,8 +1204,10 @@ static int mtk_apu_probe(struct platform_device *pdev)
 		apu->regdump_buf_sz = 0x10000;
 
 	ret = dma_set_mask_and_coherent(dev, APU_DMA_MASK);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to set DMA mask\n");
+	if (ret) {
+		ret = dev_err_probe(dev, ret, "failed to set DMA mask\n");
+		goto err_put_devs;
+	}
 
 	mtk_apu_fw_parse_mblocks(apu);
 
@@ -1174,9 +1226,6 @@ static int mtk_apu_probe(struct platform_device *pdev)
 				 apu->wdt_irq, ret);
 	}
 	if (apu->ce_exp_irq > 0) {
-		/* Vendor apu_ce_excep_init(): program CE mask before IRQ. */
-		mtk_apu_rv_smc(apu,
-			       MTK_APUSYS_KERNEL_OP_APUSYS_CE_MASK_INIT, 0, true);
 		ret = devm_request_irq(dev, apu->ce_exp_irq,
 				       mtk_apu_ce_exp_handler,
 				       irq_get_trigger_type(apu->ce_exp_irq),
@@ -1221,6 +1270,11 @@ err_ipi:
 	mtk_apu_ipi_remove(apu);
 err_mdw:
 	mtk_apu_mdw_remove(apu);
+err_put_devs:
+	if (apu->iommu_dev)
+		put_device(apu->iommu_dev);
+	if (apu->power_dev)
+		put_device(apu->power_dev);
 	return ret;
 }
 

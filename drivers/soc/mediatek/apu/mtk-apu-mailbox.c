@@ -32,6 +32,7 @@
 #define _OUTBOX_IRQ(a)		((a)->apu_mbox + APU_MBOX_OUTBOX_IRQ)
 #define _INBOX_IRQ_MASK(a)	((a)->apu_mbox + APU_MBOX_INBOX_IRQ_MASK)
 #define WAIT_INBOX_TMO_MS	3000
+#define APU_IPI_WAIT_MAX_MS	5000
 #define APU_MBOX_HDR_IRQ_MASK	(BIT(APU_MBOX_HDR_SLOTS) - 1)
 /* Page-round the IPI share buffer like vendor apu_ipi.c (4096 B). */
 #define APU_IPI_SHARE_BUF_SIZE	PAGE_ALIGN(APU_SHARE_BUFFER_SIZE * 2)
@@ -130,8 +131,7 @@ void mtk_apu_mbox_hw_init(struct mtk_apu_dev *apu)
 
 void mtk_apu_mbox_hw_exit(struct mtk_apu_dev *apu)
 {
-	if (apu->powered)
-		writel(0xff, _INBOX_IRQ_MASK(apu));
+	writel(0xff, _INBOX_IRQ_MASK(apu));
 }
 
 static int mtk_apu_mbox_wait_inbox(struct mtk_apu_dev *apu)
@@ -162,9 +162,15 @@ static void mtk_apu_ack_outbox(struct mtk_apu_dev *apu, u32 status)
 static int mtk_apu_ipi_top_handler(void *data, unsigned int len, void *priv)
 {
 	struct mtk_apu_dev *apu = priv;
+	size_t n = len < APU_FW_VER_LEN - 1 ? len : APU_FW_VER_LEN - 1;
 
-	strscpy(apu->fw_ver, data, APU_FW_VER_LEN);
-	apu->run_signaled = true;
+	/* Payload is length-delimited and not NUL-terminated. */
+	mutex_lock(&apu->fw_ver_lock);
+	memcpy(apu->fw_ver, data, n);
+	apu->fw_ver[n] = '\0';
+	mutex_unlock(&apu->fw_ver_lock);
+
+	WRITE_ONCE(apu->run_signaled, true);
 	wake_up_interruptible(&apu->run_wq);
 
 	return 1;
@@ -176,7 +182,7 @@ static irqreturn_t mtk_apu_mbox_int_handler(int irq, void *priv)
 	struct apu_mbox_hdr hdr;
 	u32 len, calc_csum, status;
 
-	if (!apu->powered)
+	if (!READ_ONCE(apu->powered))
 		return IRQ_NONE;
 
 	/* Capture the outbox status once and W1C exactly that value. */
@@ -223,15 +229,15 @@ static irqreturn_t mtk_apu_mbox_int_handler(int irq, void *priv)
 		return IRQ_HANDLED;
 	}
 
-	apu->ipi_id = hdr.id;
-	apu->ipi_id_ack[hdr.id] = false;
+	WRITE_ONCE(apu->ipi_id, hdr.id);
+	WRITE_ONCE(apu->ipi_id_ack[hdr.id], false);
 	mutex_lock(&apu->ipi_desc[hdr.id].lock);
 
 	if (apu->ipi_desc[hdr.id].top_handler) {
 		apu->ipi_desc[hdr.id].top_handler(apu->rx_buf, len,
 						  apu->ipi_desc[hdr.id].priv);
 		mutex_unlock(&apu->ipi_desc[hdr.id].lock);
-		apu->ipi_id_ack[hdr.id] = true;
+		WRITE_ONCE(apu->ipi_id_ack[hdr.id], true);
 		wake_up(&apu->ack_wq);
 		return IRQ_HANDLED;
 	}
@@ -243,7 +249,7 @@ static irqreturn_t mtk_apu_mbox_int_handler(int irq, void *priv)
 		dev_info_ratelimited(apu->dev,
 				     "IPI id=%u (%s) has no handler\n",
 				     hdr.id, mtk_apu_ipi_name(hdr.id));
-	apu->ipi_id_ack[hdr.id] = true;
+	WRITE_ONCE(apu->ipi_id_ack[hdr.id], true);
 	wake_up(&apu->ack_wq);
 	mutex_unlock(&apu->ipi_desc[hdr.id].lock);
 
@@ -283,13 +289,17 @@ int mtk_apu_ipi_send(struct mtk_apu_dev *apu, u32 id, const void *data,
 	u32 csum;
 	int ret;
 
-	if (!apu->powered || !apu->ipi_buf)
-		return -ESHUTDOWN;
 	if (id <= APU_IPI_INIT || id >= APU_IPI_MAX ||
 	    id == APU_IPI_NS_SERVICE || len > APU_SHARE_BUFFER_SIZE || !data)
 		return -EINVAL;
+	if (wait_ms > APU_IPI_WAIT_MAX_MS)
+		wait_ms = APU_IPI_WAIT_MAX_MS;
 
 	mutex_lock(&apu->send_lock);
+	if (!READ_ONCE(apu->powered) || !apu->ipi_buf) {
+		ret = -ESHUTDOWN;
+		goto out_unlock;
+	}
 	mtk_apu_mbox_inbox_init(apu);
 	ret = mtk_apu_mbox_wait_inbox(apu);
 	if (ret)
@@ -303,13 +313,18 @@ int mtk_apu_ipi_send(struct mtk_apu_dev *apu, u32 id, const void *data,
 	hdr.csum = csum;
 	hdr.serial_no = apu->tx_serial_no++;
 
+	/*
+	 * Clear the ack before publishing the header: the reply IRQ may run
+	 * as soon as the mailbox write is visible.
+	 */
+	WRITE_ONCE(apu->ipi_id_ack[id], false);
+	WRITE_ONCE(apu->ipi_id, id);
 	mtk_apu_mbox_write_hdr(apu, &hdr);
-	apu->ipi_id = id;
-	apu->ipi_id_ack[id] = false;
 
 	if (wait_ms) {
-		timeout = jiffies + msecs_to_jiffies(wait_ms);
-		if (!wait_event_timeout(apu->ack_wq, apu->ipi_id_ack[id],
+		timeout = msecs_to_jiffies(wait_ms);
+		if (!wait_event_timeout(apu->ack_wq,
+					READ_ONCE(apu->ipi_id_ack[id]),
 					timeout)) {
 			dev_warn(apu->dev,
 				 "IPI %u (%s) ack timeout after %u ms\n",
@@ -317,7 +332,7 @@ int mtk_apu_ipi_send(struct mtk_apu_dev *apu, u32 id, const void *data,
 			ret = -ETIMEDOUT;
 			goto out_unlock;
 		}
-		apu->ipi_id_ack[id] = false;
+		WRITE_ONCE(apu->ipi_id_ack[id], false);
 	}
 
 	dev_dbg(apu->dev, "IPI sent id=%u (%s) len=%u csum=0x%x\n",
@@ -401,7 +416,6 @@ int mtk_apu_ipi_init(struct mtk_apu_dev *apu)
 	apu->rx_serial_no = 0;
 	init_waitqueue_head(&apu->ack_wq);
 	init_waitqueue_head(&apu->run_wq);
-	mutex_init(&apu->send_lock);
 
 	apu->ipi_desc[APU_IPI_INIT].top_handler = mtk_apu_ipi_top_handler;
 	apu->ipi_desc[APU_IPI_INIT].priv = apu;
@@ -416,6 +430,7 @@ int mtk_apu_ipi_init(struct mtk_apu_dev *apu)
 				apu->mbox0_irq, ret);
 			return ret;
 		}
+		apu->mbox_irq_requested = true;
 	}
 
 	apu->rpmsg = mtk_apu_rpmsg_start(apu->pdev, &mtk_apu_rpmsg_info);
@@ -431,6 +446,11 @@ void mtk_apu_ipi_remove(struct mtk_apu_dev *apu)
 {
 	struct device *dev = apu->dev;
 
+	/* Synchronize and release the mailbox IRQ before freeing its buffer. */
+	if (apu->mbox_irq_requested) {
+		devm_free_irq(dev, apu->mbox0_irq, apu);
+		apu->mbox_irq_requested = false;
+	}
 	if (apu->rpmsg) {
 		mtk_apu_rpmsg_stop(apu->rpmsg);
 		apu->rpmsg = NULL;

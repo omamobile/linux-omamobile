@@ -8,17 +8,21 @@
  * relative of the MT6359 codec (same downlink/output topology) but is reached
  * over SPMI with single-byte registers, so it has its own register map.
  *
- * This is an incremental bring-up: the downlink earpiece (receiver) output
- * path is implemented; the headphone, line-out, uplink (microphone) and the
- * downlink digital clock/charge-pump supplies are still to come, as is the
- * 26 MHz DCXO enable that lives in the companion MT6685 clock buffer.
+ * This driver implements the MTKAIF downlink/uplink, the receiver and
+ * line-out output stages, the microphone/ADC capture path, the output gain
+ * controls and the 26 MHz DCXO enable that lives in the companion MT6685
+ * clock buffer. Headphone output support is not implemented yet.
  */
 
 #include <linux/mfd/mt6685.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
@@ -29,9 +33,11 @@
 struct mt6369_priv {
 	struct device *dev;
 	struct regmap *regmap;
-	int hp_cal;		/* HP DC-offset trim from the PMIC efuse */
+	struct mutex lock;	/* protects DAPM/control sequences and shared state */
+	spinlock_t stream_lock;	/* serializes shared register sequences */
 	bool ul_active;		/* capture (uplink) stream powered */
 	bool dl_active;		/* playback (downlink) stream powered */
+	int dl_bias_refs;	/* NCP/LDO/bias users (receiver + lineout) */
 	bool spk_on;		/* lineout analog output stage powered */
 	bool rcv_on;		/* receiver analog output stage powered */
 	bool mic_muted;		/* "Mic Capture Switch" off */
@@ -61,6 +67,69 @@ static void mt6369_zcd_enable(struct mt6369_priv *priv, bool enable, int device)
 	regmap_update_bits(priv->regmap, MT6369_AUDDEC_ANA_CON128, 0x1, 0x1);
 }
 
+/*
+ * Shared downlink analog block: negative charge pump, cap-less LDOs, AU_REFN
+ * ESD, decoder clock and output switch. The receiver and line-out stages both
+ * need it, so it is enabled on the first stage and torn down only when the
+ * last downlink stage powers off.
+ */
+static void mt6369_dl_bias_get(struct mt6369_priv *priv)
+{
+	struct regmap *regmap = priv->regmap;
+
+	if (priv->dl_bias_refs++ > 0)
+		return;
+
+	/* Reduce AU_REFN ESD resistance. */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
+
+	/* Charge-pump (NCP): on, 604 kHz, toggle, 100us soft-start, enable. */
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
+	regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
+	usleep_range(250, 270);
+
+	/* Cap-less LDOs (1.5 V) and NV regulator (-1.2 V). */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
+	regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x55);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
+	usleep_range(100, 120);
+
+	/* Decoder clock and output switch (preserve capture-owned bits). */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x1);
+	regmap_write(regmap, MT6369_AUDDEC_ANA_CON16, 0x1);
+}
+
+static void mt6369_dl_bias_put(struct mt6369_priv *priv)
+{
+	struct regmap *regmap = priv->regmap;
+
+	if (priv->dl_bias_refs <= 0)
+		return;
+	if (--priv->dl_bias_refs > 0)
+		return;
+
+	/* Output switch and decoder clock off (preserve capture bits). */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON16, 0x1, 0x0);
+
+	/* NV regulator and cap-less LDOs off (preserve capture CON26 bits). */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x0);
+	regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x00);
+
+	/* Charge-pump off. */
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x1);
+
+	/* Restore AU_REFN ESD resistance. */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x0);
+}
+
 /* Downlink earpiece (receiver) analog output. Recovered from mt_rcv_event(). */
 static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
@@ -69,23 +138,10 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 	struct regmap *regmap = priv->regmap;
 
+	guard(mutex)(&priv->lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
-
-		/* Negative charge pump for the class-AB amplifier. */
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
-		regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
-		regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
-		usleep_range(250, 270);
-
-		/* Internal LDO. */
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x55);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
-		usleep_range(100, 120);
+		mt6369_dl_bias_get(priv);
 
 		/* Receiver bias. */
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0x10, 0x10);
@@ -109,9 +165,7 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		 * muted while playing.
 		 */
 		regmap_write(regmap, MT6369_AUDDEC_ANA_CON133, priv->rcv_gain);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x11, 0x1);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x9, 0x9);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON16, 0x1);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0xc, 0x8);
 
 		mt6369_zcd_enable(priv, true, 2);
@@ -122,11 +176,27 @@ static int mt_rcv_event(struct snd_soc_dapm_widget *w,
 		priv->rcv_on = false;
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0xc, 0x0);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x9, 0x0);
-		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x0);
 		regmap_write(regmap, MT6369_AUDDEC_ANA_CON133, MT6369_HPGAIN_IDLE);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0x1, 0x0);
 		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON10, 0x2, 0x0);
 		mt6369_zcd_enable(priv, false, 2);
+
+		/* Receiver-only bias and trim bits. */
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON21, 0x70, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON22, 0x10, 0x10);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc, 0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x3, 0x0);
+		/*
+		 * CON23 bits 7:6 and 5:4 are shared with the lineout output
+		 * stage; only clear them when that stage is not powered.
+		 */
+		if (!priv->spk_on) {
+			regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23,
+					   0xc0, 0x0);
+			regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23,
+					   0x30, 0x0);
+		}
+		mt6369_dl_bias_put(priv);
 		break;
 	}
 
@@ -193,23 +263,6 @@ static void mt6369_spk_enable(struct mt6369_priv *priv)
 {
 	struct regmap *regmap = priv->regmap;
 
-	/* Reduce AU_REFN ESD resistance. */
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x1);
-
-	/* Charge-pump (NCP): on, 604 kHz, toggle, 100us soft-start, enable. */
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON1, 0x1, 0x1);
-	regmap_write(regmap, MT6369_AUDNCP_CLKDIV_CON2, 0x2c);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON0, 0x1, 0x1);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON4, 0x3, 0x3);
-	regmap_update_bits(regmap, MT6369_AUDNCP_CLKDIV_CON3, 0x1, 0x0);
-	usleep_range(250, 270);
-
-	/* Cap-less LDOs (1.5 V) and NV regulator (-1.2 V). */
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x10, 0x10);
-	regmap_write(regmap, MT6369_AUDDEC_ANA_CON25, 0x55);
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON27, 0x1, 0x1);
-	usleep_range(100, 120);
-
 	/* Disable ZCD (ZCD_CON0 == ANA_CON128). */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON128, 0x0);
 
@@ -236,39 +289,47 @@ static void mt6369_spk_enable(struct mt6369_priv *priv)
 
 	/*
 	 * Lineout gain (ZCD_CON1/2 == ANA_CON129/130). LOL (CON129) feeds the
-	 * loudspeaker aw87565 and is the "Lineout Playback Volume" control;
-	 * apply the user-selected value (default 0x09 == -1 dB, matching the
-	 * stock speaker playback state). LOR (CON130) is unused on this board.
+	 * external speaker amplifier and is the "Lineout Playback Volume"
+	 * control; apply the user-selected value (default 0x09 == -1 dB,
+	 * matching the stock speaker playback state). LOR (CON130) is unused
+	 * on this board.
 	 */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON129, priv->lineout_gain);
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON130, 0x00);
 
-	/* Decoder clock, audio DAC R, low-noise mode. */
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x1);
+	/* Audio DAC R, low-noise mode; the decoder clock is in shared bias. */
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x6, 0x6);
-	regmap_write(regmap, MT6369_AUDDEC_ANA_CON16, 0x1);
 	usleep_range(100, 120);
 
 	/* Switch the LOL mux to DAC R (CON12 bits[3:2] = 1). */
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0xc, 0x4);
 }
 
-static void mt6369_spk_disable(struct regmap *regmap)
+static void mt6369_spk_disable(struct mt6369_priv *priv)
 {
-	/* LOL mux open, DAC R off, decoder clock off. */
+	struct regmap *regmap = priv->regmap;
+
+	/* LOL mux open, DAC R off. */
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0xc, 0x0);
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON0, 0x6, 0x0);
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x1, 0x0);
 
 	/* Mute LO gain, then power down the LO driver core and bias. */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON129, MT6369_DL_GAIN_MUTE);
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON130, MT6369_DL_GAIN_MUTE);
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0x1, 0x0);
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0x2, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON12, 0x10, 0x0);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON22, 0x7, 0x0);
+	if (!priv->rcv_on) {
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0xc0,
+				   0x0);
+		regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON23, 0x30,
+				   0x0);
+	}
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON13, 0x1, 0x0);
 
-	/* Disable ZCD, restore AU_REFN ESD resistance. */
+	/* Disable ZCD. */
 	regmap_write(regmap, MT6369_AUDDEC_ANA_CON128, 0x0);
-	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON5, 0x1, 0x0);
 }
 
 /* Loudspeaker (HP/LO) analog output driver. */
@@ -278,14 +339,17 @@ static int mt_spk_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
+	guard(mutex)(&priv->lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		mt6369_dl_bias_get(priv);
 		mt6369_spk_enable(priv);
 		priv->spk_on = true;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		priv->spk_on = false;
-		mt6369_spk_disable(priv->regmap);
+		mt6369_spk_disable(priv);
+		mt6369_dl_bias_put(priv);
 		break;
 	}
 
@@ -355,6 +419,22 @@ static int mt_sdm_event(struct snd_soc_dapm_widget *w,
 	return 0;
 }
 
+/* Shared MTKAIF serial-link config (protocol 2); PAD_TOP is per-direction. */
+static void mt6369_mtkaif_config(struct regmap *regmap, bool enable)
+{
+	if (enable) {
+		regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG0,
+				   0xff, 0x10);
+		regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG1,
+				   0xff, 0x02);
+	} else {
+		regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG0,
+				   0xff, 0x00);
+		regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG1,
+				   0xff, 0x00);
+	}
+}
+
 /* 26 MHz audio DCXO buffer on the companion MT6685, from mt_dcxo_event(). */
 static int mt_dcxo_event(struct snd_soc_dapm_widget *w,
 			 struct snd_kcontrol *kcontrol, int event)
@@ -363,6 +443,7 @@ static int mt_dcxo_event(struct snd_soc_dapm_widget *w,
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 	struct regmap *regmap = priv->regmap;
 
+	guard(mutex)(&priv->lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		mt6685_set_dcxo_mode(0);
@@ -382,8 +463,10 @@ static int mt_dcxo_event(struct snd_soc_dapm_widget *w,
 		regmap_write(regmap, 0x23b9, 0x14);
 		regmap_write(regmap, 0x23ba, 0x14);
 		regmap_write(regmap, 0x260f, 0x32);
+		mt6369_mtkaif_config(regmap, true);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		mt6369_mtkaif_config(regmap, false);
 		mt6685_set_dcxo(false);
 		break;
 	}
@@ -396,8 +479,7 @@ static int mt_dcxo_event(struct snd_soc_dapm_widget *w,
  */
 static void mt6369_mtkaif_tx_enable(struct regmap *regmap)
 {
-	regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG0, 0xff, 0x10);
-	regmap_update_bits(regmap, MT6369_AFE_ADDA_MTKAIF_CFG1, 0xff, 0x02);
+	mt6369_mtkaif_config(regmap, true);
 	regmap_update_bits(regmap, MT6369_AFE_AUD_PAD_TOP, 0xff, 0x12);
 	regmap_update_bits(regmap, MT6369_AFE_AUD_PAD_TOP, 0xff, 0x13);
 }
@@ -419,114 +501,143 @@ static unsigned int mt6369_pga_val(struct mt6369_priv *priv, unsigned int on)
  * MIC bias, the UL SRC datapath, the mic preamp (PGA) and ADC, the MTKAIF TX
  * link, then the UL SRC latch pulse. The teardown reverses it.
  */
+static void mt6369_mic_enable(struct mt6369_priv *priv)
+{
+	struct regmap *regmap = priv->regmap;
+	bool dl_active = priv->dl_active;
+
+	/* ADC + top audio clock; keep the playback decoder clock bit. */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x3e, 0x20);
+	regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
+	regmap_write(regmap, MT6369_AUD_TOP_CKSEL, 0x09);
+	regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON12, 0x1, 0x1);
+	/*
+	 * ADC clock enable/LDO bits in CON26 (bits 0/2/5). Preserve bit4,
+	 * the playback cap-less LDO enable.
+	 */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x01);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x05);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x25);
+	/*
+	 * MTKAIF calibration-control idle for normal capture. During full
+	 * duplex the downlink owns this register and leaves it at 0x00 (stock
+	 * sets 0x60 for capture-only, 0x00 whenever playback is co-active), so
+	 * skip the capture-only value when playback is already running and let
+	 * the downlink value stand.
+	 */
+	if (!dl_active) {
+		regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x62);
+		regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x60);
+	}
+	/* MIC bias */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x21);
+	/*
+	 * Audio-top clock gate. 0x40 gates the downlink clock and is correct for
+	 * capture-only; whenever playback is co-active the downlink clock must
+	 * stay on, so full duplex uses 0x00 (both clocks on), matching the stock
+	 * full-duplex register state.
+	 */
+	regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
+	regmap_write(regmap, MT6369_AUDIO_TOP_CON0,
+		     dl_active ? 0x00 : 0x40);
+	regmap_update_bits(regmap, MT6369_AFE_UL_DL_CON0, 0x1, 0x1);
+	/*
+	 * ADC analog bias/reference. The stock codec keeps these two registers
+	 * resident (they read 0x74/0x07 even when idle); the mainline driver
+	 * never programmed them, which left the ADC sampling a disconnected node
+	 * and the uplink delivering only zero samples. Recovered from a
+	 * stock-vs-mainline register diff of a live recording.
+	 */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON19, 0x74);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON21, 0x07);
+	/*
+	 * mic preamp (PGA) and ADC, both channels. The ADC registers carry a
+	 * static bit2 (0x04) in addition to the power-up bits: stock reads 0x54;
+	 * plain 0x50 lowers the level by about 24 dB.
+	 */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON0,
+		     mt6369_pga_val(priv, MT6369_PGA_L_ON));
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON2,
+		     mt6369_pga_val(priv, MT6369_PGA_R_ON));
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x54);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x54);
+	/* MTKAIF TX link (protocol 2) */
+	mt6369_mtkaif_tx_enable(regmap);
+	/*
+	 * Latch the UL SRC and leave it asserted. Despite the "pulse" naming
+	 * this is a level enable: the stock codec writes CON3=1 once and holds
+	 * it for the whole capture (verified by a live register dump during a
+	 * working stock recording, where 0x238b reads 0x01). Clearing it back
+	 * to 0 unlatches the SRC and the uplink delivers only zero samples.
+	 */
+	regmap_write(regmap, MT6369_AFE_UL_SRC_CON1, 0x01);
+}
+
+static void mt6369_mic_disable(struct mt6369_priv *priv)
+{
+	struct regmap *regmap = priv->regmap;
+	bool dl_active = priv->dl_active;
+
+	/* MTKAIF TX off */
+	regmap_write(regmap, MT6369_AFE_AUD_PAD_TOP, 0x10);
+	/* ADC + PGA off */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x40);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x40);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON0, 0x40);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON2, 0xc0);
+	/*
+	 * Shared UL/DL clock enable/reset registers: only tear them down when no
+	 * playback is co-active, otherwise leave them powered for the downlink.
+	 */
+	if (!dl_active) {
+		regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x00);
+		regmap_write(regmap, MT6369_AFE_UL_SRC_CON1, 0x00);
+		regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
+		regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xf5);
+		regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON12, 0x1, 0x0);
+	}
+	/* MIC bias off */
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x00);
+	regmap_write(regmap, MT6369_AUDENC_ANA_CON18, 0x00);
+	/*
+	 * ADC clock off. Preserve CON24 bit0 (playback decoder clock) and CON26
+	 * bit4 (playback cap-less LDO) when downlink is active; the
+	 * capture-owned bits are cleared.
+	 */
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x21);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x01);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON26, 0x2f, 0x00);
+	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x3e, 0x10);
+	regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
+}
+
 static int mt_mic_event(struct snd_soc_dapm_widget *w,
 			struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
-	struct regmap *regmap = priv->regmap;
+	unsigned long flags;
 
+	guard(mutex)(&priv->lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		/*
+		 * stream_lock serializes the shared UL/DL register sequences
+		 * against the atomic DAI trigger; all register I/O on this
+		 * regmap is fast_io (atomic-safe).
+		 */
+		spin_lock_irqsave(&priv->stream_lock, flags);
 		priv->ul_active = true;
-		/* ADC + top audio clock */
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x00);
-		regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
-		regmap_write(regmap, MT6369_AUD_TOP_CKSEL, 0x09);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON12, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x20);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x05);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x25);
-		/*
-		 * MTKAIF calibration-control idle for normal capture. During
-		 * full duplex the downlink owns this register and leaves it at
-		 * 0x00 (stock sets 0x60 for capture-only, 0x00 whenever playback
-		 * is co-active), so skip the capture-only value when a playback
-		 * is already running and let the downlink value stand.
-		 */
-		if (!priv->dl_active) {
-			regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x62);
-			regmap_write(regmap, MT6369_AUD_TOP_CKPDN_CON0, 0x60);
-		}
-		/* MIC bias */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x21);
-		/*
-		 * Audio-top clock gate. 0x40 gates the downlink clock and is
-		 * correct for capture-only; whenever a playback is co-active the
-		 * downlink clock must stay on, so full duplex uses 0x00 (both
-		 * clocks on), matching the stock full-duplex register state.
-		 */
-		regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
-		regmap_write(regmap, MT6369_AUDIO_TOP_CON0,
-			     priv->dl_active ? 0x00 : 0x40);
-		regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x01);
-		/*
-		 * ADC analog bias/reference. The stock codec keeps these two
-		 * registers resident (they read 0x74/0x07 even when idle); the
-		 * mainline driver never programmed them, which left the ADC
-		 * sampling a disconnected node and the uplink delivering only
-		 * zero samples. Recovered from a stock-vs-mainline register diff
-		 * of a live recording.
-		 */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON19, 0x74);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON21, 0x07);
-		/*
-		 * mic preamp (PGA) and ADC, both channels. The ADC registers
-		 * carry a static bit2 (0x04) in addition to the power-up bits:
-		 * stock reads 0x54; plain 0x50 lowers the level by about 24 dB.
-		 */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON0,
-			     mt6369_pga_val(priv, MT6369_PGA_L_ON));
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON2,
-			     mt6369_pga_val(priv, MT6369_PGA_R_ON));
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x54);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x54);
-		/* MTKAIF TX link (protocol 2) */
-		mt6369_mtkaif_tx_enable(regmap);
-		/*
-		 * Latch the UL SRC and leave it asserted. Despite the "pulse"
-		 * naming this is a level enable: the stock codec writes CON3=1
-		 * once and holds it for the whole capture (verified by a live
-		 * register dump during a working stock recording, where 0x238b
-		 * reads 0x01). Clearing it back to 0 unlatches the SRC and the
-		 * uplink delivers only zero samples.
-		 */
-		regmap_write(regmap, MT6369_AFE_UL_SRC_CON1, 0x01);
+		mt6369_mic_enable(priv);
+		spin_unlock_irqrestore(&priv->stream_lock, flags);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		spin_lock_irqsave(&priv->stream_lock, flags);
 		priv->ul_active = false;
-		/* MTKAIF TX off */
-		regmap_write(regmap, MT6369_AFE_AUD_PAD_TOP, 0x10);
-		/* ADC + PGA off */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON1, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON3, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON0, 0x40);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON2, 0xc0);
-		/*
-		 * UL SRC off + datapath reset. 0x2388 (AFE_UL_DL_CON0 top
-		 * enable) and 0x238f (AUDIO_TOP_CON0 clock gate) are shared with
-		 * the downlink, so only tear them down when no playback is
-		 * co-active; otherwise leave them powered for the downlink.
-		 */
-		if (!priv->dl_active) {
-			regmap_write(regmap, MT6369_AFE_UL_DL_CON0, 0x00);
-			regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xc0);
-			regmap_write(regmap, MT6369_AUDIO_TOP_CON0, 0xf5);
-		}
-		/* MIC bias off */
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x20);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON17, 0x00);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON18, 0x00);
-		/* ADC clock off */
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x21);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x01);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON26, 0x00);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x00);
-		regmap_write(regmap, MT6369_AUDENC_ANA_CON12, 0x00);
-		regmap_write(regmap, MT6369_AUD_TOP_CKPDN, 0x3f);
-		regmap_write(regmap, MT6369_AUDDEC_ANA_CON24, 0x10);
+		mt6369_mic_disable(priv);
+		spin_unlock_irqrestore(&priv->stream_lock, flags);
 		break;
 	}
 
@@ -581,6 +692,7 @@ void mt6369_mtkaif_calibration_disable(struct snd_soc_component *cmpnt)
 	regmap_update_bits(regmap, MT6369_AUDENC_ANA_CON12, 0x1, 0x0);
 	regmap_update_bits(regmap, MT6369_AUDDEC_ANA_CON24, 0x10, 0x10);
 	mt6685_set_dcxo(false);
+	mt6369_mtkaif_config(regmap, false);
 	regmap_update_bits(regmap, MT6369_AFE_AUD_PAD_TOP, 0xff, 0x10);
 	regmap_write(regmap, MT6369_GPIO_MODE1_CLR, 0x3f);
 	regmap_update_bits(regmap, MT6369_GPIO_DIR1, 0xc, 0x0);
@@ -703,9 +815,9 @@ static const struct snd_soc_dapm_widget mt6369_dapm_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("Receiver"),
 
 	/*
-	 * Analog LINEOUT (LOL) output stage feeding the external aw87565 amps.
-	 * On this board BOTH the loudspeaker and the earpiece are aw87565 amps
-	 * fed from LINEOUT (the codec's own RCV pins are not wired to the
+	 * Analog LINEOUT (LOL) output stage feeding the external speaker
+	 * amplifiers. On this board both the loudspeaker and the earpiece are
+	 * driven from LINEOUT (the codec's own RCV pins are not wired to the
 	 * earpiece transducer); the only difference is which amp is powered.
 	 * The LINEOUT analog driver is therefore a shared supply that powers
 	 * whenever either the "Speaker" or the "Receiver" output is active, and
@@ -758,9 +870,9 @@ static const struct snd_soc_dapm_route mt6369_dapm_routes[] = {
 /*
  * Analog output gains, one per external amplifier input:
  *  - "Lineout Playback Volume": the LOL gain (ANA_CON129, ZCD_CON1), which
- *    feeds the loudspeaker aw87565.
+ *    feeds the external speaker amplifier.
  *  - "Receiver Playback Volume": the receiver gain (ANA_CON133), which feeds
- *    the earpiece aw87565. The LOL gain has no effect on the earpiece.
+ *    the earpiece amplifier. The LOL gain has no effect on the earpiece.
  * Both 5-bit fields encode ATTENUATION: the register value increases as the
  * output gets quieter (0x00 = +8 dB, 0x09 = -1 dB, 0x12 = -10 dB, 0x1f = mute
  * on power-down). This polarity is the opposite of mt6359's lineout control;
@@ -801,6 +913,7 @@ static int mt6369_get_out_gain(struct snd_kcontrol *kcontrol,
 		(struct soc_mixer_control *)kcontrol->private_value;
 	bool on;
 
+	guard(mutex)(&priv->lock);
 	ucontrol->value.integer.value[0] =
 		mc->max - *mt6369_out_gain(priv, kcontrol, &on);
 
@@ -821,6 +934,7 @@ static int mt6369_put_out_gain(struct snd_kcontrol *kcontrol,
 	if (val > mc->max)
 		return -EINVAL;
 
+	guard(mutex)(&priv->lock);
 	gain = mt6369_out_gain(priv, kcontrol, &on);
 	reg = mc->max - val;	/* control is loudness, reg is attenuation */
 	if (reg == *gain)
@@ -847,6 +961,7 @@ static int mt6369_get_mic_switch(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 
+	guard(mutex)(&priv->lock);
 	ucontrol->value.integer.value[0] = !priv->mic_muted;
 	return 0;
 }
@@ -857,12 +972,18 @@ static int mt6369_put_mic_switch(struct snd_kcontrol *kcontrol,
 	struct snd_soc_component *cmpnt = snd_kcontrol_chip(kcontrol);
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(cmpnt);
 	bool muted = !ucontrol->value.integer.value[0];
+	unsigned long flags;
+	bool ul_active;
 
+	guard(mutex)(&priv->lock);
 	if (muted == priv->mic_muted)
 		return 0;
 
 	priv->mic_muted = muted;
-	if (priv->ul_active) {
+	spin_lock_irqsave(&priv->stream_lock, flags);
+	ul_active = priv->ul_active;
+	spin_unlock_irqrestore(&priv->stream_lock, flags);
+	if (ul_active) {
 		regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON0,
 			     mt6369_pga_val(priv, MT6369_PGA_L_ON));
 		regmap_write(priv->regmap, MT6369_AUDENC_ANA_CON2,
@@ -906,7 +1027,12 @@ static const struct snd_soc_component_driver mt6369_soc_component_driver = {
  * codec DAPM supply which powers earlier. Captured from a stock
  * earpiece-playback regmap trace.
  */
-static void mt6369_dl_enable(struct mt6369_priv *priv)
+/*
+ * DAPM events and controls hold priv->lock, while the shared UL/DL register
+ * sequences are additionally protected by stream_lock, which the atomic DAI
+ * trigger can take as well.
+ */
+static void mt6369_dl_enable(struct mt6369_priv *priv, bool ul_active)
 {
 	struct regmap *r = priv->regmap;
 
@@ -914,24 +1040,24 @@ static void mt6369_dl_enable(struct mt6369_priv *priv)
 	 * Downlink datapath preamble: re-assert the MTKAIF/audio clock gate and
 	 * pulse the DL datapath reset so it latches against the live MTKAIF link.
 	 * This must run at stream START (after the AFE back end is up), hence from
-	 * the codec DAI .trigger rather than a DAPM supply. It runs in atomic
-	 * context, so it only does quick register writes (no settling delays); the
-	 * receiver analog stage, which needs the delays, is brought up in process
-	 * context by mt_rcv_event.
+	 * the codec DAI .trigger rather than a DAPM supply. The caller runs it
+	 * under stream_lock; it only does quick register writes (no settling
+	 * delays). The receiver analog stage, which needs the delays, is brought
+	 * up in process context by mt_rcv_event.
 	 */
 	regmap_update_bits(r, MT6369_AUDENC_ANA_CON12, 0x1, 0x1);
 	regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x2);
 	regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x0);
 
-	if (!priv->ul_active) {
+	if (!ul_active) {
 		/*
 		 * Playback only: reset the datapath and leave the audio-top
 		 * clock gate at 0x30.
 		 */
 		regmap_write(r, MT6369_AUDIO_TOP_CON0, 0xb0);
 		regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x30);
-		regmap_write(r, MT6369_AFE_UL_DL_CON0, 0x1);
-		regmap_write(r, MT6369_AFE_DL_SRC2_CON0, 0x1);
+		regmap_update_bits(r, MT6369_AFE_UL_DL_CON0, 0x1, 0x1);
+		regmap_update_bits(r, MT6369_AFE_DL_SRC2_CON0, 0x1, 0x1);
 		return;
 	}
 
@@ -946,15 +1072,38 @@ static void mt6369_dl_enable(struct mt6369_priv *priv)
 	 */
 	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x80);
 	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x00);
-	regmap_write(r, MT6369_AFE_UL_DL_CON0, 0x1);
-	regmap_write(r, MT6369_AFE_DL_SRC2_CON0, 0x1);
+	regmap_update_bits(r, MT6369_AFE_UL_DL_CON0, 0x1, 0x1);
+	regmap_update_bits(r, MT6369_AFE_DL_SRC2_CON0, 0x1, 0x1);
 	regmap_write(r, MT6369_AFE_UL_SRC_CON1, 0x1);
+}
+
+static void mt6369_dl_disable(struct mt6369_priv *priv, bool ul_active)
+{
+	struct regmap *r = priv->regmap;
+
+	if (ul_active) {
+		/*
+		 * Capture still owns the shared audio clock: restore the
+		 * capture-only values that the full-duplex preamble replaced.
+		 */
+		regmap_write(r, MT6369_AUDIO_TOP_CON0, 0x40);
+		regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x60);
+		return;
+	}
+
+	/* No capture: clear the downlink clock gate and reset the datapath. */
+	regmap_update_bits(r, MT6369_AUDENC_ANA_CON12, 0x1, 0x0);
+	regmap_write(r, MT6369_AFE_UL_DL_CON0, 0x00);
+	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0xc0);
+	regmap_write(r, MT6369_AUDIO_TOP_CON0, 0xf5);
+	regmap_write(r, MT6369_AUD_TOP_CKPDN_CON0, 0x60);
 }
 
 static int mt6369_codec_dai_trigger(struct snd_pcm_substream *substream,
 				    int cmd, struct snd_soc_dai *dai)
 {
 	struct mt6369_priv *priv = snd_soc_component_get_drvdata(dai->component);
+	unsigned long flags;
 
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK)
 		return 0;
@@ -963,18 +1112,18 @@ static int mt6369_codec_dai_trigger(struct snd_pcm_substream *substream,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		spin_lock_irqsave(&priv->stream_lock, flags);
 		priv->dl_active = true;
-		mt6369_dl_enable(priv);
+		mt6369_dl_enable(priv, priv->ul_active);
+		spin_unlock_irqrestore(&priv->stream_lock, flags);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		/*
-		 * Clear the downlink marker so a later capture-only stream uses
-		 * the capture-only clock value again. A capture running now is
-		 * unaffected: the shared clock stays on.
-		 */
+		spin_lock_irqsave(&priv->stream_lock, flags);
 		priv->dl_active = false;
+		mt6369_dl_disable(priv, priv->ul_active);
+		spin_unlock_irqrestore(&priv->stream_lock, flags);
 		break;
 	default:
 		break;
@@ -1016,17 +1165,39 @@ static int mt6369_platform_driver_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct mt6369_priv *priv;
+	bool bypass_vant18 = false;
+	u32 val;
+	int ret;
 
 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
 
 	priv->dev = dev;
+	mutex_init(&priv->lock);
+	spin_lock_init(&priv->stream_lock);
 	priv->lineout_gain = 0x09;	/* -1 dB, stock speaker default */
 	priv->rcv_gain = MT6369_RCV_GAIN;	/* -10 dB, stock receiver default */
 	priv->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!priv->regmap)
 		return dev_err_probe(dev, -ENODEV, "failed to get parent regmap\n");
+
+	if (!device_property_read_u32(dev, "mediatek,bypass-vant18", &val)) {
+		if (val > 1)
+			return dev_err_probe(dev, -EINVAL,
+					     "invalid mediatek,bypass-vant18 %u\n",
+					     val);
+		bypass_vant18 = val;
+	}
+
+	if (!bypass_vant18) {
+		ret = devm_regulator_get_enable_optional(dev, "reg-vant18");
+		if (ret && ret != -ENODEV)
+			return dev_err_probe(dev, ret,
+					     "failed to enable reg-vant18 supply\n");
+	} else {
+		dev_dbg(dev, "bypass-vant18 set, skipping reg-vant18 supply\n");
+	}
 
 	platform_set_drvdata(pdev, priv);
 

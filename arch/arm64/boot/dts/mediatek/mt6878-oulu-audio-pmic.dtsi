@@ -15,10 +15,6 @@
 	mt6369_codec: codec {
 		compatible = "mediatek,mt6369-sound";
 		status = "disabled";
-		mediatek,dmic-mode = <0>;
-		mediatek,mic-type = <1 1 1>;
-		io-channels = <&oulu_mt6369_adc 0x0c>;
-		io-channel-names = "pmic_hpofs_cal";
 		reg-vant18-supply = <&mt6369_vant18>;
 		mediatek,bypass-vant18 = <1>;
 	};

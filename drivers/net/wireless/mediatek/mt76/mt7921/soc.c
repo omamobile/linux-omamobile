@@ -1400,6 +1400,7 @@ out:
 static void mt7921_soc_unregister_device(struct mt792x_dev *dev)
 {
 	struct mt76_connac_pm *pm = &dev->pm;
+	struct mt7921_soc_dev *sdev = to_soc_dev(dev);
 	struct ieee80211_hw *hw = mt76_hw(dev);
 	int i;
 
@@ -1408,7 +1409,17 @@ static void mt7921_soc_unregister_device(struct mt792x_dev *dev)
 
 	cancel_work_sync(&dev->init_work);
 	mt76_unregister_device(&dev->mt76);
-	cancel_delayed_work_sync(&to_soc_dev(dev)->lp_work);
+
+	/*
+	 * Stop both IRQ sources before cancelling reset_work and tearing the
+	 * DMA queues down: the CCIF handler can re-queue reset_work and the
+	 * main handler schedules the tasklet that touches the RX queues.
+	 */
+	devm_free_irq(dev->mt76.dev, sdev->ccif_irq, dev);
+	devm_free_irq(dev->mt76.dev, sdev->irq, dev);
+	tasklet_kill(&dev->mt76.irq_tasklet);
+
+	cancel_delayed_work_sync(&sdev->lp_work);
 	mt76_for_each_q_rx(&dev->mt76, i)
 		napi_disable(&dev->mt76.napi[i]);
 	cancel_delayed_work_sync(&pm->ps_work);
@@ -1420,8 +1431,6 @@ static void mt7921_soc_unregister_device(struct mt792x_dev *dev)
 	mt792x_dma_cleanup(dev);
 	mt7921_soc_power_off(dev);
 	skb_queue_purge(&dev->mt76.mcu.res_q);
-
-	tasklet_disable(&dev->mt76.irq_tasklet);
 }
 
 /* Legacy firmware events are handled before the common code sees them */
@@ -1669,6 +1678,8 @@ static int mt7921_soc_probe(struct platform_device *pdev)
 	dev = container_of(mdev, struct mt792x_dev, mt76);
 	sdev = to_soc_dev(dev);
 	sdev->cs = cs;
+	sdev->irq = irq;
+	sdev->ccif_irq = ccif_irq;
 	init_completion(&sdev->ap_grant);
 	INIT_DELAYED_WORK(&sdev->lp_work, mt7921_soc_lp_work);
 	sdev->rx_filter = LEGACY_RX_FILTER_BROADCAST | LEGACY_RX_FILTER_ALL_MULTICAST;
@@ -1780,7 +1791,6 @@ static void mt7921_soc_remove(struct platform_device *pdev)
 
 	mt7921_soc_unregister_device(dev);
 	set_bit(MT76_REMOVED, &mdev->phy.state);
-	devm_free_irq(&pdev->dev, platform_get_irq(pdev, 0), dev);
 	mt76_free_device(&dev->mt76);
 	release_firmware(nvram);
 }

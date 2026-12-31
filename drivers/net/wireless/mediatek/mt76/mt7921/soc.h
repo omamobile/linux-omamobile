@@ -34,6 +34,8 @@ struct mt7921_soc_dev {
 	struct mt7921_soc_bss bss[MT792x_MAX_INTERFACES];
 	/* The interface being added is an access point, DEV_INFO has no type */
 	bool adding_ap;
+	int irq;
+	int ccif_irq;
 	struct completion ap_grant;
 	/* Legacy RX packet filter, see configure_filter */
 	u32 rx_filter;

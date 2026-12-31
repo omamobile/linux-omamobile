@@ -13,15 +13,19 @@
 #include <linux/devfreq.h>
 #include <linux/nls.h>
 #include <linux/of.h>
+#include <linux/bio.h>
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/blk-pm.h>
 #include <linux/blkdev.h>
 #include <linux/clk.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/hex.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/pm_opp.h>
+#include <linux/reboot.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sched/clock.h>
 #include <linux/sizes.h>
@@ -40,6 +44,31 @@
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
 #include <linux/unaligned.h>
+
+enum {
+	UFS_LINK_SCSI_IDLE,
+	UFS_LINK_SCSI_ARMED,
+	UFS_LINK_SCSI_SENT,
+	UFS_LINK_SCSI_READ_ARMED,
+	UFS_LINK_SCSI_READ_SENT,
+	UFS_LINK_SCSI_GPT_SCAN,
+};
+
+enum { UFS_LINK_INQUIRY_LEN = 36 };
+enum {
+	UFS_LINK_BOOT_B_BLOCK = 1,
+	UFS_LINK_BOOT_B_BLOCKS = 2,
+};
+
+static const u8 ufshcd_link_lun_cdb[6] = { INQUIRY, 0, 0, 0, UFS_LINK_INQUIRY_LEN, 0 };
+
+static bool ufshcd_link_scsi_sent(struct ufs_hba *hba)
+{
+	int phase = READ_ONCE(hba->link_scsi_phase);
+
+	return phase == UFS_LINK_SCSI_SENT || phase == UFS_LINK_SCSI_READ_SENT ||
+	       phase == UFS_LINK_SCSI_GPT_SCAN;
+}
 
 #define CREATE_TRACE_POINTS
 #include "ufs_trace.h"
@@ -332,7 +361,7 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie);
 static int ufshcd_reset_and_restore(struct ufs_hba *hba);
 static int ufshcd_eh_host_reset_handler(struct scsi_cmnd *cmd);
 static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag);
-static void ufshcd_hba_exit(struct ufs_hba *hba);
+static void ufshcd_hba_exit(struct ufs_hba *hba, bool link_only);
 static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params);
 static int ufshcd_probe_hba(struct ufs_hba *hba, bool init_dev_params);
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on);
@@ -2435,6 +2464,10 @@ static inline void ufshcd_send_command(struct ufs_hba *hba,
 						  ufshcd_is_scsi_cmd(cmd));
 		__set_bit(tag, &hba->outstanding_reqs);
 		ufshcd_writel(hba, 1 << tag, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+		if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) &&
+		    ufshcd_link_scsi_sent(hba))
+			dev_info(hba->dev, "ufs-uic-v71 LUN 0 SCSI doorbell write tag=%d readback=%#x\n",
+				 tag, ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL));
 		spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 	}
 }
@@ -2506,10 +2539,11 @@ int ufshcd_copy_query_response(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 /**
  * ufshcd_hba_capabilities - Read controller capabilities
  * @hba: per adapter instance
+ * @link_only: Read capabilities for the link-only diagnostic
  *
  * Return: 0 on success, negative on error.
  */
-static inline int ufshcd_hba_capabilities(struct ufs_hba *hba)
+static inline int ufshcd_hba_capabilities(struct ufs_hba *hba, bool link_only)
 {
 	int err;
 
@@ -2526,10 +2560,12 @@ static inline int ufshcd_hba_capabilities(struct ufs_hba *hba)
 		hba->nortt = FIELD_GET(MASK_NUMBER_OUTSTANDING_RTT, hba->capabilities) + 1;
 
 	/* Read crypto capabilities */
-	err = ufshcd_hba_init_crypto_capabilities(hba);
-	if (err) {
-		dev_err(hba->dev, "crypto setup failed\n");
-		return err;
+	if (!link_only) {
+		err = ufshcd_hba_init_crypto_capabilities(hba);
+		if (err) {
+			dev_err(hba->dev, "crypto setup failed\n");
+			return err;
+		}
 	}
 
 	/*
@@ -3022,7 +3058,7 @@ static void ufshcd_setup_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd,
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 
 	__ufshcd_setup_cmd(hba, cmd, lun, tag);
-	lrbp->intr_cmd = !ufshcd_is_intr_aggr_allowed(hba);
+	lrbp->intr_cmd = hba->link_query_only || !ufshcd_is_intr_aggr_allowed(hba);
 	lrbp->req_abort_skip = false;
 
 	ufshcd_comp_scsi_upiu(hba, cmd);
@@ -3085,6 +3121,99 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	return 0;
 }
 
+static bool ufshcd_link_lun_target(const struct ufs_hba *hba, const struct scsi_device *sdev)
+{
+	return sdev->hostdata == hba && sdev->channel == 0 && sdev->id == 0 && sdev->lun == 0;
+}
+
+static u32 ufshcd_link_read_lba(struct ufs_hba *hba)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	return hba->link_diag_part_start + UFS_LINK_BOOT_B_BLOCK;
+#else
+	return 1;
+#endif
+}
+
+static unsigned int ufshcd_link_read_blocks(void)
+{
+	return IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG) ? UFS_LINK_BOOT_B_BLOCKS : 1;
+}
+
+static bool ufshcd_link_disk_read(struct ufs_hba *hba, struct scsi_cmnd *cmd, u32 lba)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_BLOCK_READ_DIAG
+	struct request *rq = scsi_cmd_to_rq(cmd);
+	struct bio *bio = READ_ONCE(hba->link_diag_read_bio);
+
+	if (!bio || rq->bio != bio || rq->biotail != bio ||
+	    rq->q->disk != bio->bi_bdev->bd_disk || !bdev_read_only(bio->bi_bdev) ||
+	    cmd->device->sdev_state != SDEV_RUNNING || req_op(rq) != REQ_OP_READ ||
+	    blk_rq_pos(rq) != (sector_t)lba * (SZ_4K / SECTOR_SIZE) ||
+	    blk_rq_bytes(rq) != ufshcd_link_read_blocks() * SZ_4K)
+		return false;
+
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG))
+		return bdev_is_partition(bio->bi_bdev) && bio_flagged(bio, BIO_REMAPPED) &&
+		       get_start_sect(bio->bi_bdev) +
+		       UFS_LINK_BOOT_B_BLOCK * (SZ_4K / SECTOR_SIZE) == blk_rq_pos(rq);
+	return bio->bi_bdev == rq->q->disk->part0;
+#else
+	return false;
+#endif
+}
+
+static void ufshcd_link_fail_gpt_scan(struct ufs_hba *hba)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	if (READ_ONCE(hba->link_scsi_phase) == UFS_LINK_SCSI_GPT_SCAN)
+		WRITE_ONCE(hba->link_gpt_failed, true);
+#endif
+}
+
+static bool ufshcd_link_gpt_scan_request(struct ufs_hba *hba, struct scsi_cmnd *cmd)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	struct request *rq = scsi_cmd_to_rq(cmd);
+	unsigned int blocks = hba->link_gpt_entry_blocks;
+	u32 last = hba->link_gpt_last_lba;
+	u32 backup = hba->link_gpt_backup_entries_lba;
+	sector_t sector = blk_rq_pos(rq);
+	sector_t lba = sector / (SZ_4K / SECTOR_SIZE);
+	u8 cdb[10] = { READ_10, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+	unsigned int index;
+
+	if (!blocks || !backup || READ_ONCE(hba->link_gpt_failed) ||
+	    !ufshcd_link_lun_target(hba, cmd->device) ||
+	    cmd->device->sdev_state != SDEV_RUNNING || req_op(rq) != REQ_OP_READ ||
+	    !rq->q->disk || !get_disk_ro(rq->q->disk) ||
+	    !rq->bio || rq->bio != rq->biotail ||
+	    rq->bio->bi_bdev != rq->q->disk->part0 || sector % (SZ_4K / SECTOR_SIZE) ||
+	    blk_rq_bytes(rq) != SZ_4K || scsi_bufflen(cmd) != SZ_4K ||
+	    cmd->sc_data_direction != DMA_FROM_DEVICE || scsi_sg_count(cmd) != 1 ||
+	    cmd->cmd_len != sizeof(cdb))
+		return false;
+
+	if (lba <= 1 + blocks)
+		index = lba;
+	else if (lba == last)
+		index = 2 + 2 * blocks;
+	else if (lba >= backup && lba < backup + blocks)
+		index = 2 + blocks + lba - backup;
+	else
+		return false;
+
+	put_unaligned_be32(lba, cdb + 2);
+	if (memcmp(cmd->cmnd, cdb, sizeof(cdb)) || test_and_set_bit(index, &hba->link_gpt_reads))
+		return false;
+	dev_info(hba->dev, "ufs-uic-v71 GPT scan admitted lba=%llu tag=%d\n",
+		 (unsigned long long)lba, rq->tag);
+	return true;
+#else
+	return false;
+#endif
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3096,9 +3225,63 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 					       struct scsi_cmnd *cmd)
 {
 	struct ufs_hba *hba = shost_priv(host);
+	bool link_lun = IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) &&
+			hba->link_query_only;
 	int tag = scsi_cmd_to_rq(cmd)->tag;
 	int err = 0;
 	struct ufs_hw_queue *hwq = NULL;
+	unsigned int diag_bytes = 0;
+
+	/* See the geometry published before arming the scan. */
+	if (link_lun && smp_load_acquire(&hba->link_scsi_phase) == UFS_LINK_SCSI_GPT_SCAN) {
+		if (ufshcd_link_gpt_scan_request(hba, cmd)) {
+			diag_bytes = SZ_4K;
+			goto send;
+		}
+		ufshcd_link_fail_gpt_scan(hba);
+		dev_err(hba->dev, "ufs-uic-v71 GPT scan rejected opcode=%#x sector=%llu bytes=%u\n",
+			cmd->cmnd[0], (unsigned long long)blk_rq_pos(scsi_cmd_to_rq(cmd)),
+			scsi_bufflen(cmd));
+		set_host_byte(cmd, DID_TRANSPORT_FAILFAST);
+		scsi_done(cmd);
+		return 0;
+	}
+	if (link_lun) {
+		/* Pairs with publication of the private GPT read bio. */
+		int phase = smp_load_acquire(&hba->link_scsi_phase);
+		bool read = phase == UFS_LINK_SCSI_READ_ARMED;
+		u8 read_cdb[10] = { READ_10 };
+		const u8 *cdb = read ? read_cdb : ufshcd_link_lun_cdb;
+		unsigned int len = read ? sizeof(read_cdb) : sizeof(ufshcd_link_lun_cdb);
+		int armed = read ? UFS_LINK_SCSI_READ_ARMED : UFS_LINK_SCSI_ARMED;
+		int sent = read ? UFS_LINK_SCSI_READ_SENT : UFS_LINK_SCSI_SENT;
+		bool target = ufshcd_link_lun_target(hba, cmd->device);
+		u32 lba = ufshcd_link_read_lba(hba);
+		bool request = read ? ufshcd_link_disk_read(hba, cmd, lba) :
+			       cmd->device->sdev_state == SDEV_CREATED;
+
+		if (read) {
+			put_unaligned_be32(lba, read_cdb + 2);
+			put_unaligned_be16(ufshcd_link_read_blocks(), read_cdb + 7);
+		}
+		diag_bytes = read ? ufshcd_link_read_blocks() * SZ_4K : UFS_LINK_INQUIRY_LEN;
+		if (!target || !request || phase != armed ||
+		    scsi_bufflen(cmd) != diag_bytes || cmd->sc_data_direction != DMA_FROM_DEVICE ||
+		    scsi_sg_count(cmd) != 1 || cmd->cmd_len != len || memcmp(cmd->cmnd, cdb, len) ||
+		    cmpxchg(&hba->link_scsi_phase, armed, sent) != armed) {
+			dev_info(hba->dev,
+				 "ufs-uic-v71 LUN 0 SCSI gate reject tag=%d phase=%d opcode=%#x bytes=%u\n",
+				 tag, phase, cmd->cmnd[0], scsi_bufflen(cmd));
+			set_host_byte(cmd, DID_TRANSPORT_FAILFAST);
+			scsi_done(cmd);
+			return 0;
+		}
+		dev_info(hba->dev, "ufs-uic-v71 LUN 0 SCSI gate accepted tag=%d phase=%d opcode=%#x\n",
+			 tag, sent, cmd->cmnd[0]);
+		goto send;
+	}
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG) && hba->link_query_only)
+		return SCSI_MLQUEUE_HOST_BUSY;
 
 	switch (hba->ufshcd_state) {
 	case UFSHCD_STATE_OPERATIONAL:
@@ -3143,6 +3326,7 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 		goto out;
 	}
 
+send:
 	hba->req_abort_count = 0;
 
 	ufshcd_hold(hba);
@@ -3151,8 +3335,24 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 			      ufshcd_scsi_to_upiu_lun(cmd->device->lun), tag);
 
 	err = ufshcd_map_sg(hba, cmd);
+	if (link_lun) {
+		unsigned int bytes = err ? 0 : sg_dma_len(scsi_sglist(cmd));
+
+		if (!err && bytes != diag_bytes) {
+			scsi_dma_unmap(cmd);
+			err = -EIO;
+		}
+		dev_info(hba->dev, "ufs-uic-v71 LUN 0 SCSI map tag=%d ret=%d sg=%u direction=%u bytes=%u\n",
+			 tag, err, scsi_sg_count(cmd), cmd->sc_data_direction, bytes);
+	}
 	if (err) {
 		ufshcd_release(hba);
+		if (link_lun) {
+			ufshcd_link_fail_gpt_scan(hba);
+			set_host_byte(cmd, DID_TRANSPORT_FAILFAST);
+			scsi_done(cmd);
+			return 0;
+		}
 		goto out;
 	}
 
@@ -3181,6 +3381,9 @@ static enum scsi_qc_status ufshcd_queue_reserved_command(struct Scsi_Host *host,
 	struct ufs_hba *hba = shost_priv(host);
 	struct ufs_hw_queue *hwq =
 		hba->mcq_enabled ? ufshcd_mcq_req_to_hwq(hba, rq) : NULL;
+
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG) && hba->link_query_only)
+		return SCSI_MLQUEUE_HOST_BUSY;
 
 	ufshcd_add_query_upiu_trace(hba, UFS_QUERY_SEND, lrbp->ucd_req_ptr);
 	ufshcd_send_command(hba, cmd, hwq);
@@ -4779,6 +4982,29 @@ static void ufshcd_init_pwr_info(struct ufs_hba *hba)
 	hba->pwr_info.hs_rate = 0;
 }
 
+static int ufshcd_get_max_gear(struct ufs_hba *hba, u8 peer, u32 *gear, u32 *mode)
+{
+	int ret;
+
+	ret = ufshcd_dme_get_attr(hba, UIC_ARG_MIB(PA_MAXRXHSGEAR), gear, peer);
+	if (ret)
+		return ret;
+	if (*gear)
+		return 0;
+
+	/* Only a successful zero HS gear indicates a PWM-only link. */
+	ret = ufshcd_dme_get_attr(hba, UIC_ARG_MIB(PA_MAXRXPWMGEAR), gear, peer);
+	if (ret)
+		return ret;
+	if (!*gear) {
+		dev_err(hba->dev, "Invalid %s max PWM gear\n", peer ? "peer" : "local");
+		return -EINVAL;
+	}
+
+	*mode = SLOW_MODE;
+	return 0;
+}
+
 /**
  * ufshcd_get_max_pwr_mode - reads the max power mode negotiated with device
  * @hba: per-adapter instance
@@ -4787,76 +5013,63 @@ static void ufshcd_init_pwr_info(struct ufs_hba *hba)
  */
 static int ufshcd_get_max_pwr_mode(struct ufs_hba *hba)
 {
-	struct ufs_pa_layer_attr *pwr_info = &hba->max_pwr_info.info;
+	struct ufs_pa_layer_attr pwr_info = {};
+	int ret;
 
 	if (hba->max_pwr_info.is_valid)
 		return 0;
 
 	if (hba->quirks & UFSHCD_QUIRK_HIBERN_FASTAUTO) {
-		pwr_info->pwr_tx = FASTAUTO_MODE;
-		pwr_info->pwr_rx = FASTAUTO_MODE;
+		pwr_info.pwr_tx = FASTAUTO_MODE;
+		pwr_info.pwr_rx = FASTAUTO_MODE;
 	} else {
-		pwr_info->pwr_tx = FAST_MODE;
-		pwr_info->pwr_rx = FAST_MODE;
+		pwr_info.pwr_tx = FAST_MODE;
+		pwr_info.pwr_rx = FAST_MODE;
 	}
-	pwr_info->hs_rate = PA_HS_MODE_B;
+	pwr_info.hs_rate = PA_HS_MODE_B;
 
 	/* Get the connected lane count */
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES),
-			&pwr_info->lane_rx);
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
-			&pwr_info->lane_tx);
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDRXDATALANES),
+			     &pwr_info.lane_rx);
+	if (ret)
+		goto err;
+	ret = ufshcd_dme_get(hba, UIC_ARG_MIB(PA_CONNECTEDTXDATALANES),
+			     &pwr_info.lane_tx);
+	if (ret)
+		goto err;
 
-	if (!pwr_info->lane_rx || !pwr_info->lane_tx ||
-	    pwr_info->lane_rx > UFS_MAX_LANES ||
-	    pwr_info->lane_tx > UFS_MAX_LANES) {
+	if (!pwr_info.lane_rx || !pwr_info.lane_tx ||
+	    pwr_info.lane_rx > UFS_MAX_LANES ||
+	    pwr_info.lane_tx > UFS_MAX_LANES) {
 		dev_err(hba->dev, "%s: invalid connected lanes value. rx=%d, tx=%d\n",
 				__func__,
-				pwr_info->lane_rx,
-				pwr_info->lane_tx);
+				pwr_info.lane_rx,
+				pwr_info.lane_tx);
 		return -EINVAL;
 	}
 
-	if (pwr_info->lane_rx != pwr_info->lane_tx) {
+	if (pwr_info.lane_rx != pwr_info.lane_tx) {
 		dev_err(hba->dev, "%s: asymmetric connected lanes. rx=%d, tx=%d\n",
 			__func__,
-				pwr_info->lane_rx,
-				pwr_info->lane_tx);
+				pwr_info.lane_rx,
+				pwr_info.lane_tx);
 		return -EINVAL;
 	}
 
-	/*
-	 * First, get the maximum gears of HS speed.
-	 * If a zero value, it means there is no HSGEAR capability.
-	 * Then, get the maximum gears of PWM speed.
-	 */
-	ufshcd_dme_get(hba, UIC_ARG_MIB(PA_MAXRXHSGEAR), &pwr_info->gear_rx);
-	if (!pwr_info->gear_rx) {
-		ufshcd_dme_get(hba, UIC_ARG_MIB(PA_MAXRXPWMGEAR),
-				&pwr_info->gear_rx);
-		if (!pwr_info->gear_rx) {
-			dev_err(hba->dev, "%s: invalid max pwm rx gear read = %d\n",
-				__func__, pwr_info->gear_rx);
-			return -EINVAL;
-		}
-		pwr_info->pwr_rx = SLOW_MODE;
-	}
+	ret = ufshcd_get_max_gear(hba, DME_LOCAL, &pwr_info.gear_rx, &pwr_info.pwr_rx);
+	if (ret)
+		goto err;
+	ret = ufshcd_get_max_gear(hba, DME_PEER, &pwr_info.gear_tx, &pwr_info.pwr_tx);
+	if (ret)
+		goto err;
 
-	ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_MAXRXHSGEAR),
-			&pwr_info->gear_tx);
-	if (!pwr_info->gear_tx) {
-		ufshcd_dme_peer_get(hba, UIC_ARG_MIB(PA_MAXRXPWMGEAR),
-				&pwr_info->gear_tx);
-		if (!pwr_info->gear_tx) {
-			dev_err(hba->dev, "%s: invalid max pwm tx gear read = %d\n",
-				__func__, pwr_info->gear_tx);
-			return -EINVAL;
-		}
-		pwr_info->pwr_tx = SLOW_MODE;
-	}
-
+	hba->max_pwr_info.info = pwr_info;
 	hba->max_pwr_info.is_valid = true;
 	return 0;
+
+err:
+	/* A positive UIC result is not a Linux errno. */
+	return ret > 0 ? -EIO : ret;
 }
 
 /**
@@ -5332,10 +5545,11 @@ static int ufshcd_validate_link_params(struct ufs_hba *hba)
 /**
  * ufshcd_link_startup - Initialize unipro link startup
  * @hba: per adapter instance
+ * @enable_queues: Make the host controller operational for command transfer
  *
  * Return: 0 for success, non-zero in case of failure.
  */
-static int ufshcd_link_startup(struct ufs_hba *hba)
+static int ufshcd_link_startup(struct ufs_hba *hba, bool enable_queues)
 {
 	int ret;
 	int retries = DME_LINKSTARTUP_RETRIES;
@@ -5352,6 +5566,12 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 link_startup:
 	do {
 		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+
+		ret = ufshcd_vops_prepare_link_startup(hba);
+		if (ret) {
+			ufshcd_update_evt_hist(hba, UFS_EVT_LINK_STARTUP_FAIL, (u32)ret);
+			goto out;
+		}
 
 		ret = ufshcd_dme_link_startup(hba);
 
@@ -5413,7 +5633,8 @@ link_startup:
 
 	/* Clear UECPA once due to LINERESET has happened during LINK_STARTUP */
 	ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
-	ret = ufshcd_make_hba_operational(hba);
+	if (enable_queues)
+		ret = ufshcd_make_hba_operational(hba);
 out:
 	if (ret)
 		dev_err(hba->dev, "link startup failed %d\n", ret);
@@ -5588,6 +5809,26 @@ static int ufshcd_sdev_init(struct scsi_device *sdev)
 
 	hba = shost_priv(sdev->host);
 
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG) && hba->link_query_only) {
+		/* Host registration still needs its reserved-command pseudo-device. */
+		if (sdev->lun == U64_MAX)
+			return 0;
+		if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) ||
+		    READ_ONCE(hba->link_scsi_phase) != UFS_LINK_SCSI_ARMED ||
+		    !ufshcd_link_lun_target(hba, sdev))
+			return -ENODEV;
+
+		/* The diagnostic omits normal LU queries, PM links and ULD binding. */
+		sdev->skip_vpd_pages = 1;
+		sdev->no_report_opcodes = 1;
+		sdev->no_uld_attach = 1;
+		sdev->sdev_gendev.groups = NULL;
+#ifdef CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG
+		sdev->malibu_diag_ro_blocks = hba->link_diag_ro_blocks;
+#endif
+		return 0;
+	}
+
 	/* Mode sense(6) is not supported by UFS, so use Mode sense(10) */
 	sdev->use_10_for_ms = 1;
 
@@ -5638,6 +5879,16 @@ static int ufshcd_sdev_configure(struct scsi_device *sdev,
 	struct request_queue *q = sdev->request_queue;
 
 	lim->dma_pad_mask = PRDT_DATA_BYTE_COUNT_PAD - 1;
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) && hba->link_query_only) {
+#ifdef CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG
+		if (sdev->malibu_diag_ro_blocks) {
+			lim->logical_block_size = SZ_4K;
+			lim->physical_block_size = SZ_4K;
+			lim->io_min = SZ_4K;
+		}
+#endif
+		return 0;
+	}
 
 	/*
 	 * Block runtime-pm until all consumers are added.
@@ -5795,7 +6046,7 @@ static inline int ufshcd_transfer_rsp_status(struct ufs_hba *hba,
 			 * solution could be to abort the system suspend if
 			 * UFS device needs urgent BKOPs.
 			 */
-			if (!hba->pm_op_in_progress &&
+			if (!hba->link_query_only && !hba->pm_op_in_progress &&
 			    !ufshcd_eh_in_progress(hba) &&
 			    ufshcd_is_exception_event(lrbp->ucd_rsp_ptr))
 				/* Flushed in suspend */
@@ -5927,6 +6178,29 @@ void ufshcd_release_scsi_cmd(struct ufs_hba *hba, struct scsi_cmnd *cmd)
 	ufshcd_clk_scaling_update_busy(hba);
 }
 
+static void ufshcd_link_check_lun_response(struct ufs_hba *hba, struct scsi_cmnd *cmd,
+					   struct ufshcd_lrb *lrb, enum utp_ocs ocs)
+{
+	const struct utp_upiu_header *rsp = &lrb->ucd_rsp_ptr->header;
+	int tag = scsi_cmd_to_rq(cmd)->tag;
+	u32 residual = be32_to_cpu(lrb->ucd_rsp_ptr->sr.residual_transfer_count);
+
+	dev_info(hba->dev, "ufs-uic-v71 LUN 0 SCSI IRQ tag=%d opcode=%#x OCS=%#x type=%#x response=%#x status=%#x raw=%#x residual=%u\n",
+		 tag, cmd->cmnd[0], ocs, rsp->transaction_code, rsp->response,
+		 rsp->status, cmd->result, residual);
+	if (cmd->result || ocs != OCS_SUCCESS ||
+	    rsp->transaction_code != UPIU_TRANSACTION_RESPONSE ||
+	    rsp->lun || rsp->task_tag != tag || rsp->response || rsp->ehs_length ||
+	    rsp->data_segment_length || residual ||
+	    (rsp->flags & (UPIU_RSP_FLAG_UNDERFLOW | UPIU_RSP_FLAG_OVERFLOW))) {
+		ufshcd_link_fail_gpt_scan(hba);
+		cmd->result = DID_TRANSPORT_FAILFAST << 16;
+		scsi_set_resid(cmd, scsi_bufflen(cmd));
+		memset(cmd->sense_buffer, 0, SCSI_SENSE_BUFFERSIZE);
+		cmd->sense_len = 0;
+	}
+}
+
 /**
  * ufshcd_compl_one_cqe - handle a completion queue entry
  * @hba: per adapter instance
@@ -5953,6 +6227,10 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 			ufshcd_update_monitor(hba, cmd);
 		ufshcd_add_command_trace(hba, cmd, UFS_CMD_COMP);
 		cmd->result = ufshcd_transfer_rsp_status(hba, cmd, cqe);
+		if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) &&
+		    ufshcd_link_scsi_sent(hba))
+			ufshcd_link_check_lun_response(hba, cmd, lrbp,
+						       ufshcd_get_tr_ocs(lrbp, cqe));
 		ufshcd_release_scsi_cmd(hba, cmd);
 	} else {
 		if (cqe) {
@@ -6112,6 +6390,20 @@ static void ufshcd_mcq_compl_pending_transfer(struct ufs_hba *hba,
  */
 static irqreturn_t ufshcd_transfer_req_compl(struct ufs_hba *hba)
 {
+	if (hba->link_query_only && READ_ONCE(hba->link_scsi_phase) == UFS_LINK_SCSI_IDLE) {
+		/* Pairs with the release when arming the INQUIRY completion. */
+		struct completion *done = smp_load_acquire(&hba->link_inquiry_done);
+
+		if (done && !ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL)) {
+			/* A stale interrupt must not complete an unissued request. */
+			dma_rmb();
+			if ((READ_ONCE(hba->utrdl_base_addr[0].header.ocs) & MASK_OCS) !=
+			    OCS_INVALID_COMMAND_STATUS)
+				complete(done);
+		}
+		return IRQ_HANDLED;
+	}
+
 	/* Resetting interrupt aggregation counters first and reading the
 	 * DOOR_BELL afterward allows us to handle all the completed requests.
 	 * In order to prevent other interrupts starvation the DB is read once
@@ -6119,7 +6411,7 @@ static irqreturn_t ufshcd_transfer_req_compl(struct ufs_hba *hba)
 	 * false interrupt if device completes another request after resetting
 	 * aggregation and before reading the DB.
 	 */
-	if (ufshcd_is_intr_aggr_allowed(hba) &&
+	if (!hba->link_query_only && ufshcd_is_intr_aggr_allowed(hba) &&
 	    !(hba->quirks & UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR))
 		ufshcd_reset_intr_aggr(hba);
 
@@ -6746,6 +7038,10 @@ static inline bool ufshcd_is_saved_err_fatal(struct ufs_hba *hba)
 void ufshcd_schedule_eh_work(struct ufs_hba *hba)
 {
 	lockdep_assert_held(hba->host->host_lock);
+
+	/* A diagnostic query may fail, but must never reinitialize the device. */
+	if (hba->link_query_only)
+		return;
 
 	/* handle fatal errors only when link is not in error state */
 	if (hba->ufshcd_state != UFSHCD_STATE_ERROR) {
@@ -9168,9 +9464,15 @@ void ufshcd_parse_dev_ref_clk_freq(struct ufs_hba *hba, struct clk *refclk)
 
 static int ufshcd_set_dev_ref_clk(struct ufs_hba *hba)
 {
+	bool read_only = hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK;
 	int err;
 	u32 ref_clk;
 	u32 freq = hba->dev_ref_clk_freq;
+
+	if (read_only && freq >= ARRAY_SIZE(ufs_ref_clk_freqs) - 1) {
+		dev_err(hba->dev, "cannot validate bRefClkFreq without a valid host reference clock\n");
+		return -EINVAL;
+	}
 
 	err = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
 			QUERY_ATTR_IDN_REF_CLK_FREQ, 0, 0, &ref_clk);
@@ -9179,6 +9481,17 @@ static int ufshcd_set_dev_ref_clk(struct ufs_hba *hba)
 		dev_err(hba->dev, "failed reading bRefClkFreq. err = %d\n",
 			err);
 		goto out;
+	}
+
+	if (read_only) {
+		dev_info(hba->dev, "bRefClkFreq=%#x, expected %#x (%lu Hz)\n",
+			 ref_clk, freq, ufs_ref_clk_freqs[freq].freq_hz);
+		if (ref_clk != freq) {
+			dev_err(hba->dev, "bRefClkFreq mismatch; leaving the device attribute unchanged\n");
+			return -EINVAL;
+		}
+
+		return 0;
 	}
 
 	if (ref_clk == freq)
@@ -9227,10 +9540,11 @@ static int ufshcd_device_params_init(struct ufs_hba *hba)
 		hba->dev_info.f_power_on_wp_en = flag;
 
 	/* Probe maximum power mode co-supported by both UFS host and device */
-	if (ufshcd_get_max_pwr_mode(hba))
-		dev_err(hba->dev,
-			"%s: Failed getting max supported power mode\n",
-			__func__);
+	ret = ufshcd_get_max_pwr_mode(hba);
+	if (ret) {
+		dev_err(hba->dev, "Failed getting max supported power mode: %d\n", ret);
+		goto out;
+	}
 
 	ufshcd_retrieve_tx_eq_settings(hba);
 out:
@@ -9353,11 +9667,47 @@ err:
 	return ret;
 }
 
+static int ufshcd_setup_mcq_esi(struct ufs_hba *hba)
+{
+	void *group;
+	int ret;
+
+	if (!hba->vops || !hba->vops->config_esi)
+		return -EOPNOTSUPP;
+	if (hba->mcq_esi_res)
+		return ufshcd_mcq_vops_config_esi(hba);
+
+	group = devres_open_group(hba->dev, NULL, GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+
+	ret = ufshcd_mcq_vops_config_esi(hba);
+	if (ret) {
+		devres_release_group(hba->dev, group);
+		return ret;
+	}
+
+	devres_close_group(hba->dev, group);
+	hba->mcq_esi_res = group;
+	return 0;
+}
+
+static void ufshcd_release_mcq_esi(struct ufs_hba *hba)
+{
+	if (!hba->mcq_esi_res)
+		return;
+
+	ufshcd_rmwl(hba, ESI_ENABLE, 0, REG_UFS_MEM_CFG);
+	devres_release_group(hba->dev, hba->mcq_esi_res);
+	hba->mcq_esi_res = NULL;
+	hba->mcq_esi_enabled = false;
+}
+
 static void ufshcd_config_mcq(struct ufs_hba *hba)
 {
 	int ret;
 
-	ret = ufshcd_mcq_vops_config_esi(hba);
+	ret = ufshcd_setup_mcq_esi(hba);
 	hba->mcq_esi_enabled = !ret;
 	dev_info(hba->dev, "ESI %sconfigured\n", ret ? "is not " : "");
 
@@ -9398,6 +9748,12 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 {
 	int ret;
 
+	if (hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK) {
+		ret = ufshcd_set_dev_ref_clk(hba);
+		if (ret)
+			return ret;
+	}
+
 	ufshcd_tune_unipro_params(hba);
 
 	/* UFS device is also active now */
@@ -9419,7 +9775,8 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 	 * Set the right value to bRefClkFreq in LS_MODE before attempting to
 	 * switch to HS gears.
 	 */
-	if (ufshcd_get_op_mode(hba) == LS_MODE &&
+	if (!(hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK) &&
+	    ufshcd_get_op_mode(hba) == LS_MODE &&
 	    hba->dev_ref_clk_freq != REF_CLK_FREQ_INVAL)
 		ufshcd_set_dev_ref_clk(hba);
 
@@ -9443,7 +9800,7 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 
-	ret = ufshcd_link_startup(hba);
+	ret = ufshcd_link_startup(hba, true);
 	if (ret)
 		return ret;
 
@@ -9573,9 +9930,50 @@ out:
 		dev_err(hba->dev, "%s failed: %d\n", __func__, ret);
 }
 
+static enum scsi_timeout_action ufshcd_link_lun_timeout(struct ufs_hba *hba,
+							struct scsi_cmnd *cmd)
+{
+	int tag = scsi_cmd_to_rq(cmd)->tag;
+	int ret = 0;
+
+	ufshcd_disable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+	synchronize_irq(hba->irq);
+	if (!test_bit(tag, &hba->outstanding_reqs))
+		return SCSI_EH_DONE;
+	ufshcd_link_fail_gpt_scan(hba);
+
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag))
+		ret = ufshcd_clear_cmd(hba, tag);
+	if (ret)
+		ufshcd_hba_stop(hba);
+
+	dev_err(hba->dev, "ufs-uic-v71 LUN 0 SCSI timeout tag=%d clear=%d hce=%#x\n",
+		tag, ret, ufshcd_readl(hba, REG_CONTROLLER_ENABLE));
+	if (ret && (ufshcd_readl(hba, REG_CONTROLLER_ENABLE) & CONTROLLER_ENABLE) &&
+	    (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) & BIT(tag))) {
+		/*
+		 * Keep the request and DMA mapping live. An orderly reboot may
+		 * wait for this probe, so bypass device shutdown.
+		 */
+		dev_emerg(hba->dev, "ufs-uic-v71 LUN 0 SCSI DMA still active; emergency restart\n");
+		emergency_restart();
+		return SCSI_EH_RESET_TIMER;
+	}
+	scoped_guard(spinlock_irq, &hba->outstanding_lock)
+		__clear_bit(tag, &hba->outstanding_reqs);
+	ufshcd_release_scsi_cmd(hba, cmd);
+	set_host_byte(cmd, DID_TRANSPORT_FAILFAST);
+	scsi_done(cmd);
+	return SCSI_EH_DONE;
+}
+
 static enum scsi_timeout_action ufshcd_eh_timed_out(struct scsi_cmnd *scmd)
 {
 	struct ufs_hba *hba = shost_priv(scmd->device->host);
+
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG) && hba->link_query_only)
+		return ufshcd_link_lun_timeout(hba, scmd);
 
 	if (!hba->pm_op_in_progress) {
 		/* Activate the error handler in the SCSI core. */
@@ -9978,7 +10376,7 @@ static int ufshcd_variant_hba_init(struct ufs_hba *hba)
 	return err;
 }
 
-static int ufshcd_hba_init(struct ufs_hba *hba)
+static int ufshcd_hba_init(struct ufs_hba *hba, bool link_only)
 {
 	int err;
 
@@ -10020,8 +10418,10 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
 	if (err)
 		goto out_disable_vreg;
 
-	ufs_debugfs_hba_init(hba);
-	ufs_fault_inject_hba_init(hba);
+	if (!link_only) {
+		ufs_debugfs_hba_init(hba);
+		ufs_fault_inject_hba_init(hba);
+	}
 
 	hba->is_powered = true;
 	goto out;
@@ -10036,7 +10436,7 @@ out:
 	return err;
 }
 
-static void ufshcd_hba_exit(struct ufs_hba *hba)
+static void ufshcd_hba_exit(struct ufs_hba *hba, bool link_only)
 {
 	if (hba->is_powered) {
 		ufshcd_pm_qos_exit(hba);
@@ -10044,7 +10444,8 @@ static void ufshcd_hba_exit(struct ufs_hba *hba)
 		ufshcd_exit_clk_gating(hba);
 		if (hba->eh_wq)
 			destroy_workqueue(hba->eh_wq);
-		ufs_debugfs_hba_exit(hba);
+		if (!link_only)
+			ufs_debugfs_hba_exit(hba);
 		ufshcd_vops_exit(hba);
 		ufshcd_setup_vreg(hba, false);
 		ufshcd_setup_clocks(hba, false);
@@ -10911,6 +11312,21 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
 	hba->is_powered = false;
 }
 
+static void ufshcd_free_tmf_queue(struct ufs_hba *hba)
+{
+	blk_mq_destroy_queue(hba->tmf_queue);
+	blk_put_queue(hba->tmf_queue);
+	blk_mq_free_tag_set(&hba->tmf_tag_set);
+}
+
+static void ufshcd_remove_scsi_host(struct ufs_hba *hba)
+{
+	if (hba->scsi_host_added) {
+		scsi_remove_host(hba->host);
+		hba->scsi_host_added = false;
+	}
+}
+
 /**
  * ufshcd_remove - de-allocate SCSI host and host memory space
  *		data structure memory
@@ -10925,15 +11341,13 @@ void ufshcd_remove(struct ufs_hba *hba)
 	ufs_rpmb_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
-	blk_mq_destroy_queue(hba->tmf_queue);
-	blk_put_queue(hba->tmf_queue);
-	blk_mq_free_tag_set(&hba->tmf_tag_set);
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_free_tmf_queue(hba);
+	ufshcd_remove_scsi_host(hba);
 	/* disable interrupts */
 	ufshcd_disable_intr(hba, hba->intr_mask);
 	ufshcd_hba_stop(hba);
-	ufshcd_hba_exit(hba);
+	ufshcd_release_mcq_esi(hba);
+	ufshcd_hba_exit(hba, false);
 }
 EXPORT_SYMBOL_GPL(ufshcd_remove);
 
@@ -11141,23 +11555,1234 @@ free_tmf_tag_set:
 	blk_mq_free_tag_set(&hba->tmf_tag_set);
 
 remove_scsi_host:
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_remove_scsi_host(hba);
 
 	return err;
 }
 
+static bool ufshcd_link_inquiry_valid(const u8 *data)
+{
+	return data[0] == TYPE_DISK && (data[3] & 0xf) == 2 &&
+	       data[4] >= UFS_LINK_INQUIRY_LEN - 5;
+}
+
+static int ufshcd_link_start_scsi(struct ufs_hba *hba)
+{
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) ||
+	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) ||
+	    !(ufshcd_readl(hba, REG_CONTROLLER_STATUS) & UTP_TRANSFER_REQ_LIST_READY))
+		return -EIO;
+
+	ufshcd_writel(hba, UTP_TRANSFER_REQ_COMPL, REG_INTERRUPT_STATUS);
+	if (ufshcd_readl(hba, REG_INTERRUPT_STATUS) & UTP_TRANSFER_REQ_COMPL)
+		return -EIO;
+	ufshcd_writel(hba, UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) !=
+	    UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT)
+		return -EIO;
+
+	return 0;
+}
+
+static int ufshcd_link_stop_scsi(struct ufs_hba *hba)
+{
+	ufshcd_disable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+	synchronize_irq(hba->irq);
+	WRITE_ONCE(hba->link_scsi_phase, UFS_LINK_SCSI_IDLE);
+	ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) ||
+	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL))
+		return -EIO;
+	return 0;
+}
+
+static int __maybe_unused ufshcd_link_read_block(struct ufs_hba *hba,
+						 struct block_device *bdev,
+						 const u8 *reference)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_BLOCK_READ_DIAG
+	struct request_queue *queue = bdev->bd_disk->queue;
+	unsigned int timeout = queue->rq_timeout;
+	unsigned int bytes = ufshcd_link_read_blocks() * SZ_4K;
+	unsigned int i;
+	struct folio *folio;
+	struct bio *bio;
+	u8 *data;
+	int ret, stop;
+
+	if (!reference)
+		return -EINVAL;
+
+	folio = folio_alloc(GFP_NOIO | __GFP_ZERO, get_order(bytes));
+	if (!folio)
+		return -ENOMEM;
+	bio = bio_alloc(bdev, 1, REQ_OP_READ | REQ_SYNC | REQ_NOMERGE, GFP_NOIO);
+	if (!bio) {
+		ret = -ENOMEM;
+		goto free_folio;
+	}
+	if (bdev_is_partition(bdev))
+		bio->bi_iter.bi_sector = UFS_LINK_BOOT_B_BLOCK * (SZ_4K / SECTOR_SIZE);
+	else
+		bio->bi_iter.bi_sector = SZ_4K / SECTOR_SIZE;
+	if (!bio_add_folio(bio, folio, bytes, 0)) {
+		ret = -EIO;
+		goto put_bio;
+	}
+
+	data = folio_address(folio);
+	for (i = 0; i < bytes; i++)
+		data[i] = ~reference[i];
+
+	ret = ufshcd_link_start_scsi(hba);
+	if (ret)
+		goto put_bio;
+	blk_queue_rq_timeout(queue, HZ);
+	WRITE_ONCE(hba->link_diag_read_bio, bio);
+	/* Publish the bio before the dispatcher sees the read phase. */
+	smp_store_release(&hba->link_scsi_phase, UFS_LINK_SCSI_READ_ARMED);
+	ufshcd_enable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+
+	ret = submit_bio_wait(bio);
+	if (!ret && READ_ONCE(hba->link_scsi_phase) != UFS_LINK_SCSI_READ_SENT)
+		ret = -EIO;
+
+	stop = ufshcd_link_stop_scsi(hba);
+	WRITE_ONCE(hba->link_diag_read_bio, NULL);
+	blk_queue_rq_timeout(queue, timeout);
+	if (!ret)
+		ret = stop;
+	if (!ret && memcmp(data, reference, bytes))
+		ret = -EBADMSG;
+	dev_info(hba->dev, "ufs-uic-v73 LUN 0 block comparison part=%u lba=%u bytes=%u ret=%d\n",
+		 bdev_partno(bdev), ufshcd_link_read_lba(hba), bytes, ret);
+
+put_bio:
+	bio_put(bio);
+free_folio:
+	memzero_explicit(folio_address(folio), bytes);
+	folio_put(folio);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+static int __maybe_unused ufshcd_link_verify_gpt_scan(struct ufs_hba *hba, struct gendisk *disk)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	unsigned int reads = 3 + 2 * hba->link_gpt_entry_blocks;
+	unsigned int partitions = 0;
+	struct block_device *part;
+	unsigned long index;
+
+	if (READ_ONCE(hba->link_gpt_failed) || hba->link_gpt_reads != GENMASK(reads - 1, 0)) {
+		dev_err(hba->dev, "ufs-uic-v71 GPT scan incomplete reads=%#lx expected=%u failed=%u\n",
+			hba->link_gpt_reads, reads, hba->link_gpt_failed);
+		return -EIO;
+	}
+
+	xa_for_each_start(&disk->part_tbl, index, part, 1) {
+		if (!bdev_read_only(part))
+			return -EROFS;
+		partitions++;
+	}
+	if (partitions != hba->link_gpt_partitions) {
+		dev_err(hba->dev, "ufs-uic-v71 GPT scan partition count=%u expected=%u\n",
+			partitions, hba->link_gpt_partitions);
+		return -EIO;
+	}
+	dev_info(hba->dev, "ufs-uic-v71 LUN 0 GPT scan verified partitions=%u metadata_reads=%u\n",
+		 partitions, reads);
+#endif
+	return 0;
+}
+
+static int __maybe_unused ufshcd_link_read_published_boot_b(struct ufs_hba *hba,
+							    struct gendisk *disk,
+							    const u8 *reference)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	const unsigned int sectors_per_block = SZ_4K / SECTOR_SIZE;
+	sector_t start = (sector_t)hba->link_diag_part_start * sectors_per_block;
+	sector_t length = (sector_t)hba->link_diag_part_blocks * sectors_per_block;
+	struct block_device *part;
+	int ret;
+
+	scoped_guard(mutex, &disk->open_mutex) {
+		part = xa_load(&disk->part_tbl, hba->link_diag_partno);
+		if (!part || !bdev_is_partition(part) || part->bd_disk != disk ||
+		    bdev_partno(part) != hba->link_diag_partno || !bdev_read_only(part) ||
+		    !part->bd_meta_info ||
+		    memcmp(part->bd_meta_info->volname, "boot_b", sizeof("boot_b")) ||
+		    get_start_sect(part) != start || bdev_nr_sectors(part) != length)
+			return -EPROTO;
+		get_device(&part->bd_device);
+	}
+
+	ret = ufshcd_link_read_block(hba, part, reference);
+	put_device(&part->bd_device);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+static int ufshcd_link_observe_ro_disk(struct ufs_hba *hba, struct scsi_device *sdev,
+				       const u8 *reference)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG
+	struct gendisk *disk;
+	bool scan = IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG);
+	int ret, stop = 0;
+
+	if (!sdev->malibu_diag_ro_blocks || sdev->removable)
+		return -EPROTO;
+
+	if (scan) {
+		ret = ufshcd_link_start_scsi(hba);
+		if (ret)
+			return ret;
+		blk_queue_rq_timeout(sdev->request_queue, HZ);
+		/* Publish the validated geometry before accepting scanner requests. */
+		smp_store_release(&hba->link_scsi_phase, UFS_LINK_SCSI_GPT_SCAN);
+		ufshcd_enable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	}
+
+	/* Only the private child may attach, and the INQUIRY token is closed. */
+	sdev->no_uld_attach = 0;
+	scsi_unblock_requests(hba->host);
+	ret = device_attach(&sdev->sdev_gendev);
+	disk = sdev->request_queue->disk;
+	if (scan) {
+		stop = ufshcd_link_stop_scsi(hba);
+		if (ret == 1 && disk)
+			set_bit(GD_SUPPRESS_PART_SCAN, &disk->state);
+	}
+	if (ret == 1 && !stop && disk && disk_live(disk) && get_disk_ro(disk) &&
+	    !!(disk->flags & GENHD_FL_NO_PART) != scan &&
+	    queue_logical_block_size(disk->queue) == SZ_4K &&
+	    get_capacity(disk) == sdev->malibu_diag_ro_blocks * (SZ_4K / SECTOR_SIZE)) {
+		dev_info(hba->dev, "ufs-uic-v71 LUN 0 disk read-only sectors=%llu block_size=%u initial_scan=%u\n",
+			 (unsigned long long)get_capacity(disk), SZ_4K, scan);
+		ret = scan ? ufshcd_link_verify_gpt_scan(hba, disk) :
+		      ufshcd_link_read_block(hba, disk->part0, reference);
+		if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG))
+			ret = ufshcd_link_read_published_boot_b(hba, disk, reference);
+		if (!ret)
+			/* Let the RAM stage sample sysfs without opening the disk. */
+			msleep(4000);
+	} else {
+		dev_err(hba->dev, "ufs-uic-v68 LUN 0 disk verification failed attach=%d\n", ret);
+		ret = ret < 0 ? ret : -EIO;
+	}
+	scsi_block_requests(hba->host);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+static int ufshcd_link_scan_lun(struct ufs_hba *hba, const u8 *reference)
+{
+	struct Scsi_Host *host = hba->host;
+	struct scsi_device *sdev;
+	int ret;
+
+	ret = ufshcd_link_start_scsi(hba);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(hba->link_scsi_phase, UFS_LINK_SCSI_ARMED);
+	ufshcd_enable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	scsi_unblock_requests(host);
+	sdev = __scsi_add_device(host, 0, 0, 0, hba);
+	scsi_block_requests(host);
+	ret = ufshcd_link_stop_scsi(hba);
+
+	if (IS_ERR(sdev)) {
+		ret = PTR_ERR(sdev);
+		dev_info(hba->dev, "ufs-uic-v68 LUN 0 add ret=%d\n", ret);
+		return ret;
+	}
+
+	if (!ufshcd_link_lun_target(hba, sdev) ||
+	    !sdev->is_visible || sdev->sdev_state != SDEV_RUNNING ||
+	    sdev->type != TYPE_DISK || sdev->inq_periph_qual || !sdev->no_uld_attach ||
+	    sdev->inquiry_len != UFS_LINK_INQUIRY_LEN ||
+	    device_is_bound(&sdev->sdev_gendev))
+		ret = -EIO;
+	dev_info(hba->dev, "ufs-uic-v71 LUN 0 child visible=%u state=%u type=%u inquiry_len=%u no_uld=%u ret=%d\n",
+		 sdev->is_visible, sdev->sdev_state, sdev->type, sdev->inquiry_len,
+		 sdev->no_uld_attach, ret);
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG))
+		ret = ufshcd_link_observe_ro_disk(hba, sdev, reference);
+	scsi_remove_device(sdev);
+	scsi_device_put(sdev);
+	return ret;
+}
+
+static int ufshcd_link_probe_scsi_host(struct ufs_hba *hba, const u8 *reference)
+{
+	struct Scsi_Host *host = hba->host;
+	struct scsi_device *sdev;
+	bool mcq_sup = hba->mcq_sup;
+	unsigned int devices = 0;
+	int ret;
+
+	if (hba->mcq_enabled || !hba->lsdb_sup || hba->scsi_host_added ||
+	    hba->ufshcd_state != UFSHCD_STATE_RESET)
+		return -EOPNOTSUPP;
+
+	/* Keep registration in legacy mode and leave dispatch blocked. */
+	hba->mcq_sup = false;
+	scsi_block_requests(host);
+	ret = ufshcd_add_scsi_host(hba);
+	dev_info(hba->dev, "ufs-uic-v59 SCSI host registration ret=%d\n", ret);
+	if (!ret) {
+		shost_for_each_device(sdev, host)
+			if (sdev != host->pseudo_sdev)
+				devices++;
+
+		dev_info(hba->dev, "ufs-uic-v59 SCSI host registered devices=%u\n", devices);
+		if (!devices && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SINGLE_LUN_DIAG))
+			ret = ufshcd_link_scan_lun(hba, reference);
+		ufshcd_remove_scsi_host(hba);
+		ufshcd_free_tmf_queue(hba);
+		dev_info(hba->dev, "ufs-uic-v59 SCSI host removed state=%u\n",
+			 scsi_get_host_state(host));
+		if (devices || scsi_get_host_state(host) != SHOST_DEL)
+			ret = -EIO;
+	}
+	hba->mcq_sup = mcq_sup;
+	return ret;
+}
+
+static void ufshcd_abort_init(struct ufs_hba *hba, bool link_only)
+{
+	bool scan_pending = hba->scsi_host_added;
+	bool trace_cleanup = link_only && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_HIBERN8_GATING_DIAG);
+
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI cleanup start\n");
+
+	/* Prevent recovery and clock gating while the failed probe unwinds. */
+	scoped_guard(spinlock_irq, hba->host->host_lock)
+		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	disable_work_sync(&hba->eh_work);
+	disable_work_sync(&hba->eeh_work);
+
+	ufshcd_hold(hba);
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI interrupt mask write\n");
+	ufshcd_writel(hba, 0, REG_INTERRUPT_ENABLE);
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI interrupt mask readback\n");
+	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI stop begin\n");
+	ufshcd_hba_stop(hba);
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI stop returned; freeing IRQ\n");
+	devm_free_irq(hba->dev, hba->irq, hba);
+	if (trace_cleanup)
+		dev_info(hba->dev, "ufs-uic-v47 HCI IRQ freed\n");
+	hba->is_irq_enabled = false;
+	ufshcd_release_mcq_esi(hba);
+	ufshcd_release(hba);
+
+	if (scan_pending) {
+		ufshcd_remove_scsi_host(hba);
+		ufshcd_free_tmf_queue(hba);
+		pm_runtime_put_noidle(hba->dev);
+	}
+}
+
+static int ufshcd_probe_hibern8(struct ufs_hba *hba)
+{
+	int ret;
+
+	/* Clock gating must not wake this one-shot link during cleanup. */
+	if (ufshcd_can_hibern8_during_gating(hba))
+		return -EOPNOTSUPP;
+	if (!ufshcd_is_hba_active(hba) || !hba->is_irq_enabled ||
+	    !(ufshcd_readl(hba, REG_INTERRUPT_ENABLE) & UIC_HIBERNATE_ENTER))
+		return -EIO;
+
+	/* Only a fresh, explicit Hibern8-enter IRQ may complete this request. */
+	if (ufshcd_is_auto_hibern8_supported(hba)) {
+		ufshcd_writel(hba, 0, REG_AUTO_HIBERNATE_IDLE_TIMER);
+		ufshcd_readl(hba, REG_AUTO_HIBERNATE_IDLE_TIMER);
+	}
+	ufshcd_disable_intr(hba, UFSHCD_UIC_PWR_MASK & ~UIC_HIBERNATE_ENTER);
+	ufshcd_writel(hba, UIC_HIBERNATE_ENTER, REG_INTERRUPT_STATUS);
+	ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+	synchronize_irq(hba->irq);
+
+	ufshcd_set_link_active(hba);
+	/* The link-only HBA has no queues or device to recover. */
+	hba->pm_op_in_progress = true;
+	ret = ufshcd_uic_hibern8_enter(hba);
+	hba->pm_op_in_progress = false;
+	if (!ret)
+		ufshcd_set_link_hibern8(hba);
+
+	return ret;
+}
+
+/* No SCSI host is registered here; only slot zero may be rung. */
+static int ufshcd_link_submit_slot(struct ufs_hba *hba)
+{
+	u32 doorbell;
+	int ret;
+
+	dma_wmb();
+	ufshcd_writel(hba, BIT(0), REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	ret = read_poll_timeout(ufshcd_readl, doorbell, !doorbell, 50, 100000,
+				false, hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	if (ret) {
+		int clear = ufshcd_clear_cmd(hba, 0);
+
+		dev_err(hba->dev, "ufs-uic-v48 doorbell timeout; clear ret=%d\n", clear);
+		return ret;
+	}
+
+	dma_rmb();
+	return 0;
+}
+
+static int ufshcd_link_query_submit(struct ufs_hba *hba, enum query_opcode opcode, u32 *value)
+{
+	struct utp_devman_cmd_desc *ucd = hba->devman_ucd_base_addr;
+	struct utp_transfer_req_desc *utrd = hba->utrdl_base_addr;
+	struct utp_upiu_req *req = (void *)ucd->command_upiu;
+	struct utp_upiu_rsp *rsp = (void *)ucd->response_upiu;
+	bool query = opcode != UPIU_QUERY_OPCODE_NOP;
+	u8 transaction = query ? UPIU_TRANSACTION_QUERY_RSP : UPIU_TRANSACTION_NOP_IN;
+	const char *name;
+	u8 idn = 0;
+	int ret;
+
+	switch (opcode) {
+	case UPIU_QUERY_OPCODE_NOP:
+		name = "NOP";
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		name = "READ_ATTR(0x0a)";
+		idn = QUERY_ATTR_IDN_REF_CLK_FREQ;
+		break;
+	case UPIU_QUERY_OPCODE_SET_FLAG:
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_DEVICE_INIT_DIAG))
+			return -EOPNOTSUPP;
+		name = opcode == UPIU_QUERY_OPCODE_SET_FLAG ? "SET_FLAG" : "READ_FLAG";
+		idn = QUERY_FLAG_IDN_FDEVICEINIT;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	memset(req, 0, sizeof(*req));
+	memset(rsp, 0, sizeof(*rsp));
+	utrd->header = (struct request_desc_header) {
+		.command_type = UTP_CMD_TYPE_UFS_STORAGE,
+		.ocs = OCS_INVALID_COMMAND_STATUS,
+	};
+	utrd->prd_table_length = 0;
+	if (query) {
+		req->header.transaction_code = UPIU_TRANSACTION_QUERY_REQ;
+		req->header.query_function = opcode == UPIU_QUERY_OPCODE_SET_FLAG ?
+			UPIU_QUERY_FUNC_STANDARD_WRITE_REQUEST :
+			UPIU_QUERY_FUNC_STANDARD_READ_REQUEST;
+		req->qr.opcode = opcode;
+		req->qr.idn = idn;
+	} else {
+		req->header.transaction_code = UPIU_TRANSACTION_NOP_OUT;
+	}
+
+	ret = ufshcd_link_submit_slot(hba);
+	if (ret)
+		return ret;
+
+	if (opcode != UPIU_QUERY_OPCODE_READ_FLAG || (utrd->header.ocs & MASK_OCS) ||
+	    rsp->header.response)
+		dev_info(hba->dev, "ufs-uic-v48 %s response OCS=%#x type=%#x code=%#x\n",
+			 name, utrd->header.ocs, rsp->header.transaction_code,
+			 rsp->header.response);
+	if ((utrd->header.ocs & MASK_OCS) != OCS_SUCCESS ||
+	    rsp->header.transaction_code != transaction || rsp->header.task_tag ||
+	    rsp->header.response || rsp->header.data_segment_length)
+		return -EIO;
+	if (query) {
+		if (rsp->qr.opcode != opcode || rsp->qr.idn != idn || rsp->qr.index ||
+		    rsp->qr.selector)
+			return -EIO;
+		*value = be32_to_cpu(rsp->qr.value);
+	}
+
+	return 0;
+}
+
+static int ufshcd_link_query_device_init(struct ufs_hba *hba)
+{
+	ktime_t start, deadline;
+	unsigned int polls = 0;
+	u32 flag = 1;
+	int ret;
+
+	ret = ufshcd_link_query_submit(hba, UPIU_QUERY_OPCODE_SET_FLAG, &flag);
+	dev_info(hba->dev, "ufs-uic-v49 fDeviceInit SET ret=%d\n", ret);
+	if (ret)
+		return ret;
+
+	start = ktime_get();
+	deadline = ktime_add_ms(start, FDEVICEINIT_COMPL_TIMEOUT);
+	do {
+		polls++;
+		ret = ufshcd_link_query_submit(hba, UPIU_QUERY_OPCODE_READ_FLAG, &flag);
+		if (ret || !(flag & 1))
+			break;
+		usleep_range(500, 1000);
+	} while (ktime_before(ktime_get(), deadline));
+	if (!ret && (flag & 1))
+		ret = -ETIMEDOUT;
+	dev_info(hba->dev, "ufs-uic-v49 fDeviceInit raw=%#x polls=%u elapsed_us=%lld ret=%d\n",
+		 flag, polls, ktime_us_delta(ktime_get(), start), ret);
+	return ret;
+}
+
+static int ufshcd_link_submit_slot_irq(struct ufs_hba *hba, const char *name)
+{
+	DECLARE_COMPLETION_ONSTACK(done);
+	u32 doorbell, irq_status;
+	unsigned long completed;
+
+	/* Discard the transfer status left by the earlier polled commands. */
+	ufshcd_writel(hba, UTP_TRANSFER_REQ_COMPL, REG_INTERRUPT_STATUS);
+	irq_status = ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+	synchronize_irq(hba->irq);
+	if (irq_status & UTP_TRANSFER_REQ_COMPL)
+		return -EIO;
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL))
+		return -EBUSY;
+
+	dma_wmb();
+	/* Publish the initialized completion before the IRQ handler can use it. */
+	smp_store_release(&hba->link_inquiry_done, &done);
+	ufshcd_enable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	ufshcd_writel(hba, BIT(0), REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	completed = wait_for_completion_timeout(&done, msecs_to_jiffies(100));
+
+	ufshcd_disable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+	synchronize_irq(hba->irq);
+	WRITE_ONCE(hba->link_inquiry_done, NULL);
+
+	if (completed) {
+		dma_rmb();
+		dev_info(hba->dev, "ufs-uic-v51 %s IRQ observed\n", name);
+		return 0;
+	}
+
+	doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
+	irq_status = ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+	dma_rmb();
+	dev_err(hba->dev, "ufs-uic-v51 %s IRQ timeout doorbell=%#x status=%#x OCS=%#x\n",
+		name, doorbell, irq_status, READ_ONCE(hba->utrdl_base_addr[0].header.ocs));
+	if (doorbell & BIT(0)) {
+		int clear = ufshcd_clear_cmd(hba, 0);
+
+		dev_info(hba->dev, "ufs-uic-v51 %s timeout clear ret=%d\n", name, clear);
+	}
+	return -ETIMEDOUT;
+}
+
+enum {
+	UFS_LINK_CAPACITY_LEN = 8,
+	UFS_LINK_GPT_MAX_BLOCKS = 4,
+	UFS_LINK_LUN_HEADER_LEN = 8,
+	UFS_LINK_REPORT_LUNS_LEN = UFS_LINK_LUN_HEADER_LEN + 16 * sizeof(struct scsi_lun),
+};
+
+struct ufs_link_payload {
+	struct device *dev;
+	u8 *data;
+	dma_addr_t dma;
+	size_t size;
+	u32 received;
+};
+
+/*
+ * The payload is coherent DMA: hand it back once the caller has read it, so a
+ * polled query does not keep a mapping per iteration. The dev is carried here
+ * because a cleanup keeps no reference to the host.
+ */
+static void ufshcd_link_free_payload(struct ufs_link_payload *payload)
+{
+	if (!payload->data)
+		return;
+	memzero_explicit(payload->data, payload->size);
+	dmam_free_coherent(payload->dev, payload->size, payload->data, payload->dma);
+	payload->data = NULL;
+}
+
+DEFINE_FREE(ufshcd_link_payload, struct ufs_link_payload, ufshcd_link_free_payload(&_T));
+
+/* Return true for the current reset UNIT ATTENTION observed on D1. */
+static bool ufshcd_link_log_sense(struct ufs_hba *hba, const char *name,
+				  const struct utp_upiu_rsp *rsp)
+{
+	const u8 *sense = rsp->sr.sense_data;
+	u16 segment_len = be16_to_cpu(rsp->header.data_segment_length);
+	u16 sense_len = be16_to_cpu(rsp->sr.sense_data_len);
+	struct scsi_sense_hdr hdr;
+
+	if (sense_len < 8 || sense_len > sizeof(rsp->sr.sense_data) ||
+	    segment_len < sizeof(rsp->sr.sense_data_len) + sense_len ||
+	    segment_len > sizeof(rsp->sr.sense_data_len) + sizeof(rsp->sr.sense_data) ||
+	    !scsi_normalize_sense(sense, sense_len, &hdr) || hdr.response_code > 0x73 ||
+	    (hdr.response_code < 0x72 && (sense_len < 14 || sense[7] < 6))) {
+		dev_info(hba->dev, "ufs-uic-v54 %s CHECK CONDITION sense unavailable segment=%u len=%u\n",
+			 name, segment_len, sense_len);
+		return false;
+	}
+
+	dev_info(hba->dev,
+		 "ufs-uic-v54 %s CHECK CONDITION sense format=%#x key=%#x asc=%#x ascq=%#x len=%u\n",
+		 name, hdr.response_code, hdr.sense_key, hdr.asc, hdr.ascq, sense_len);
+	return (hdr.response_code == 0x70 || hdr.response_code == 0x72) &&
+	       hdr.sense_key == UNIT_ATTENTION && hdr.asc == 0x29 && hdr.ascq == 0;
+}
+
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+static bool ufshcd_link_reference_allowed(struct ufs_hba *hba, u32 lba, u8 blocks)
+{
+	unsigned int end = UFS_LINK_BOOT_B_BLOCK + UFS_LINK_BOOT_B_BLOCKS;
+
+	return hba->link_diag_partno && hba->link_diag_part_blocks >= end &&
+	       blocks == 1 && lba >= hba->link_diag_part_start &&
+	       lba - hba->link_diag_part_start < end;
+}
+#endif
+
+static int ufshcd_link_scsi_read(struct ufs_hba *hba, u8 opcode, u32 lba, u8 blocks,
+				 struct ufs_link_payload *payload, bool *retry)
+{
+	bool irq = IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_INQUIRY_IRQ_DIAG);
+	bool backup_header = false;
+	bool partition_block = false;
+	struct utp_devman_cmd_desc *ucd = hba->devman_ucd_base_addr;
+	struct utp_transfer_req_desc *utrd = hba->utrdl_base_addr;
+	struct utp_upiu_req *req = (void *)ucd->command_upiu;
+	struct utp_upiu_rsp *rsp = (void *)ucd->response_upiu;
+	struct ufshcd_sg_entry *prd = (void *)ucd->prd_table;
+	dma_addr_t data_dma;
+	const char *name;
+	u8 *data;
+	u8 lun = 0;
+	u32 len, residual;
+	int ret;
+
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	backup_header = lba > 2 && lba == hba->link_gpt_last_lba;
+#endif
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	partition_block = ufshcd_link_reference_allowed(hba, lba, blocks);
+#endif
+	switch (opcode) {
+	case INQUIRY:
+		name = "INQUIRY";
+		len = UFS_LINK_INQUIRY_LEN;
+		break;
+	case READ_CAPACITY:
+		if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_CAPACITY_DIAG) || !irq)
+			return -EOPNOTSUPP;
+		name = "READ CAPACITY(10)";
+		len = UFS_LINK_CAPACITY_LEN;
+		break;
+	case READ_10:
+		if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_LBA0_DIAG) || !irq)
+			return -EOPNOTSUPP;
+		if (lba == 2) {
+			if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_ENTRIES_DIAG) ||
+			    !blocks || blocks > UFS_LINK_GPT_MAX_BLOCKS)
+				return -EOPNOTSUPP;
+		} else if ((lba > 1 && !backup_header && !partition_block) || blocks != 1 ||
+			   (lba == 1 && !IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_HEADER_DIAG))) {
+			return -EOPNOTSUPP;
+		}
+		name = "READ(10)";
+		len = blocks * SZ_4K;
+		break;
+	case REPORT_LUNS:
+		if (!IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_REPORT_LUNS_DIAG) || !irq)
+			return -EOPNOTSUPP;
+		name = "REPORT LUNS";
+		lun = UFS_UPIU_REPORT_LUNS_WLUN;
+		len = UFS_LINK_REPORT_LUNS_LEN;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	if (hba->quirks & UFSHCD_QUIRK_PRDT_BYTE_GRAN ||
+	    ufshcd_sg_entry_size(hba) != sizeof(*prd))
+		return -EOPNOTSUPP;
+
+	data = dmam_alloc_coherent(hba->dev, len, &data_dma, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	payload->dev = hba->dev;
+	payload->data = data;
+	payload->dma = data_dma;
+	payload->size = len;
+
+	memset(data, 0xff, len);
+	memset(req, 0, sizeof(*req));
+	memset(rsp, 0, sizeof(*rsp));
+	req->header.transaction_code = UPIU_TRANSACTION_COMMAND;
+	req->header.flags = UPIU_CMD_FLAGS_READ;
+	req->header.lun = lun;
+	req->sc.exp_data_transfer_len = cpu_to_be32(len);
+	req->sc.cdb[0] = opcode;
+	if (opcode == INQUIRY)
+		req->sc.cdb[4] = len;
+	else if (opcode == READ_10) {
+		put_unaligned_be32(lba, &req->sc.cdb[2]);
+		req->sc.cdb[8] = blocks;
+	} else if (opcode == REPORT_LUNS) {
+		put_unaligned_be32(len, &req->sc.cdb[6]);
+	}
+
+	*prd = (struct ufshcd_sg_entry) {
+		.addr = cpu_to_le64(data_dma),
+		.size = cpu_to_le32(len - 1),
+	};
+	utrd->header = (struct request_desc_header) {
+		.command_type = UTP_CMD_TYPE_UFS_STORAGE,
+		.data_direction = UTP_DEVICE_TO_HOST,
+		.interrupt = irq,
+		.ocs = OCS_INVALID_COMMAND_STATUS,
+	};
+	utrd->prd_table_length = cpu_to_le16(1);
+
+	if (irq)
+		ret = ufshcd_link_submit_slot_irq(hba, name);
+	else
+		ret = ufshcd_link_submit_slot(hba);
+	if (ret)
+		return ret;
+
+	residual = be32_to_cpu(rsp->sr.residual_transfer_count);
+	dev_info(hba->dev,
+		 "ufs-uic-v53 %s OCS=%#x type=%#x response=%#x status=%#x flags=%#x residual=%u\n",
+		 name, utrd->header.ocs, rsp->header.transaction_code, rsp->header.response,
+		 rsp->header.status, rsp->header.flags, residual);
+	if ((utrd->header.ocs & MASK_OCS) != OCS_SUCCESS ||
+	    rsp->header.transaction_code != UPIU_TRANSACTION_RESPONSE ||
+	    rsp->header.lun != lun || rsp->header.task_tag || rsp->header.ehs_length)
+		return -EIO;
+	if (rsp->header.status == SAM_STAT_CHECK_CONDITION) {
+		bool reset_attention = ufshcd_link_log_sense(hba, name, rsp);
+
+		if (retry && opcode == READ_CAPACITY && rsp->header.response == 1 &&
+		    reset_attention)
+			*retry = true;
+	}
+	if (rsp->header.response || rsp->header.status != SAM_STAT_GOOD ||
+	    rsp->header.data_segment_length || (rsp->header.flags & UPIU_RSP_FLAG_OVERFLOW))
+		return -EIO;
+	if (opcode == REPORT_LUNS) {
+		if (residual > len - UFS_LINK_LUN_HEADER_LEN ||
+		    !!(rsp->header.flags & UPIU_RSP_FLAG_UNDERFLOW) != !!residual)
+			return -EIO;
+	} else if (residual || (rsp->header.flags & UPIU_RSP_FLAG_UNDERFLOW)) {
+		return -EIO;
+	}
+
+	payload->received = len - residual;
+	return 0;
+}
+
+static int ufshcd_link_inquiry(struct ufs_hba *hba)
+{
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u8 *data;
+	int ret;
+
+	ret = ufshcd_link_scsi_read(hba, INQUIRY, 0, 0, &payload, NULL);
+	if (ret)
+		return ret;
+
+	data = payload.data;
+
+	dev_info(hba->dev, "ufs-uic-v50 INQUIRY qualifier=%u type=%#x version=%#x format=%#x additional=%u\n",
+		 data[0] >> 5, data[0] & 0x1f, data[2], data[3] & 0xf, data[4]);
+	if (!ufshcd_link_inquiry_valid(data))
+		return -EPROTO;
+
+	return 0;
+}
+
+static int ufshcd_link_read_capacity(struct ufs_hba *hba, u32 *logical_block_size,
+				     u32 *last_block)
+{
+	u32 last_lba, block_size;
+	bool retry = false;
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u8 *data;
+	int ret;
+
+	ret = ufshcd_link_scsi_read(hba, READ_CAPACITY, 0, 0, &payload, &retry);
+	if (retry) {
+		dev_info(hba->dev, "ufs-uic-v55 READ CAPACITY(10) retry after current reset UNIT ATTENTION\n");
+		ufshcd_link_free_payload(&payload);
+		ret = ufshcd_link_scsi_read(hba, READ_CAPACITY, 0, 0, &payload, NULL);
+	}
+	if (ret)
+		return ret;
+
+	data = payload.data;
+
+	last_lba = get_unaligned_be32(data);
+	block_size = get_unaligned_be32(data + 4);
+	dev_info(hba->dev, "ufs-uic-v53 READ CAPACITY(10) geometry last_lba=%u block_size=%u\n",
+		 last_lba, block_size);
+	if (last_lba == U32_MAX)
+		return -EOVERFLOW;
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_HEADER_DIAG) && last_lba < 1)
+		return -EPROTO;
+	if (block_size < 512 || block_size > 4096 || !is_power_of_2(block_size))
+		return -EPROTO;
+
+	dev_info(hba->dev, "ufs-uic-v53 READ CAPACITY(10) capacity_bytes=%llu\n",
+		 (last_lba + 1ULL) * block_size);
+	*logical_block_size = block_size;
+	*last_block = last_lba;
+	return 0;
+}
+
+static int ufshcd_link_read_lba0(struct ufs_hba *hba, u32 logical_block_size)
+{
+	bool dma_changed, mbr_signature;
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u8 *data;
+	int ret;
+
+	if (logical_block_size != SZ_4K)
+		return -EPROTO;
+
+	ret = ufshcd_link_scsi_read(hba, READ_10, 0, 1, &payload, NULL);
+	if (ret)
+		return ret;
+
+	data = payload.data;
+
+	dma_changed = memchr_inv(data, 0xff, SZ_4K);
+	mbr_signature = data[510] == 0x55 && data[511] == 0xaa;
+	ufshcd_link_free_payload(&payload);
+	dev_info(hba->dev, "ufs-uic-v56 READ(10) LUN 0 LBA 0 bytes=%u dma_changed=%u mbr_signature=%u\n",
+		 logical_block_size, dma_changed, mbr_signature);
+	return dma_changed ? 0 : -ENODATA;
+}
+
+static int ufshcd_link_validate_gpt_header(u8 *data, u32 lba)
+{
+	u32 size, expected_crc, crc;
+
+	/* GPT revision 1.0 header prefix, as used by the EFI partition parser. */
+	if (memcmp(data, "EFI PART", 8) || get_unaligned_le32(data + 8) != 0x10000 ||
+	    get_unaligned_le32(data + 20) || get_unaligned_le64(data + 24) != lba)
+		return -EPROTO;
+	size = get_unaligned_le32(data + 12);
+	if (size < 92 || size > SZ_4K)
+		return -EPROTO;
+
+	expected_crc = get_unaligned_le32(data + 16);
+	put_unaligned_le32(0, data + 16);
+	crc = ~crc32_le(~0U, data, size);
+	put_unaligned_le32(expected_crc, data + 16);
+
+	return crc == expected_crc ? 0 : -EBADMSG;
+}
+
+static int ufshcd_link_validate_scan_layout(struct ufs_hba *hba, const u8 *header,
+					    const u8 *entries, u32 count, u32 blocks,
+					    u32 last_lba)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	u64 first = get_unaligned_le64(header + 40);
+	u64 last = get_unaligned_le64(header + 48);
+	unsigned int partitions = 0;
+	u32 i;
+
+	/* Check that a backup header and array can fit after the usable range. */
+	if (last_lba <= blocks + 1 || get_unaligned_le64(header + 32) != last_lba ||
+	    first > last || last >= last_lba - blocks)
+		return -EPROTO;
+
+	for (i = 0; i < count; i++) {
+		const u8 *entry = entries + i * 128;
+		u64 start = get_unaligned_le64(entry + 32);
+		u64 end = get_unaligned_le64(entry + 40);
+
+		if (!memchr_inv(entry, 0, 16))
+			continue;
+		if (start < first || end < start || end > last)
+			return -EPROTO;
+		partitions++;
+	}
+	if (!partitions)
+		return -ENODATA;
+	hba->link_gpt_last_lba = last_lba;
+	hba->link_gpt_entry_blocks = blocks;
+	hba->link_gpt_partitions = partitions;
+	dev_info(hba->dev, "ufs-uic-v71 GPT scan layout entry_blocks=%u partitions=%u backup=%u\n",
+		 blocks, partitions, last_lba);
+#endif
+	return 0;
+}
+
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+static int ufshcd_link_match_backup_gpt(u8 *backup, const u8 *primary, u32 last_lba,
+					u32 blocks, u32 *array_lba)
+{
+	u64 start = get_unaligned_le64(backup + 72);
+	int ret;
+
+	ret = ufshcd_link_validate_gpt_header(backup, last_lba);
+	if (ret)
+		return ret;
+
+	if (get_unaligned_le64(backup + 32) != 1 ||
+	    memcmp(backup + 40, primary + 40, 32) ||
+	    memcmp(backup + 80, primary + 80, 12) ||
+	    !blocks || blocks > UFS_LINK_GPT_MAX_BLOCKS || blocks >= last_lba ||
+	    start <= get_unaligned_le64(primary + 48) || start > last_lba - blocks)
+		return -EPROTO;
+
+	*array_lba = start;
+	return 0;
+}
+#endif
+
+static int ufshcd_link_read_backup_gpt(struct ufs_hba *hba, const u8 *primary, u32 last_lba,
+				       u32 blocks)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u32 array_lba;
+	int ret;
+
+	ret = ufshcd_link_scsi_read(hba, READ_10, last_lba, 1, &payload, NULL);
+	if (ret)
+		return ret;
+
+	ret = ufshcd_link_match_backup_gpt(payload.data, primary, last_lba, blocks, &array_lba);
+	ufshcd_link_free_payload(&payload);
+	if (ret)
+		return ret;
+	hba->link_gpt_backup_entries_lba = array_lba;
+	dev_info(hba->dev, "ufs-uic-v71 backup GPT header verified lba=%u entries_lba=%u blocks=%u\n",
+		 last_lba, array_lba, blocks);
+#endif
+	return 0;
+}
+
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+static int ufshcd_link_select_boot_b(struct ufs_hba *hba, const u8 *entries, u32 count)
+{
+	static const u8 label[] = { 'b', 0, 'o', 0, 'o', 0, 't', 0, '_', 0, 'b', 0, 0, 0 };
+	u64 start, end;
+	unsigned int partno = 0;
+	u32 i;
+
+	/* The primary array CRC and every in-use extent have already passed. */
+	for (i = 0; i < count; i++) {
+		const u8 *entry = entries + i * 128;
+
+		if (!memchr_inv(entry, 0, 16) || memcmp(entry + 56, label, sizeof(label)))
+			continue;
+		if (partno)
+			return -ENOTUNIQ;
+		partno = i + 1;
+	}
+	if (!partno)
+		return -ENODEV;
+
+	start = get_unaligned_le64(entries + (partno - 1) * 128 + 32);
+	end = get_unaligned_le64(entries + (partno - 1) * 128 + 40);
+	if (start < 4 || end < start || end >= hba->link_gpt_last_lba ||
+	    end - start + 1 != SZ_64M / SZ_4K)
+		return -EPROTO;
+
+	for (i = 0; i < count; i++) {
+		const u8 *entry = entries + i * 128;
+
+		if (i + 1 == partno || !memchr_inv(entry, 0, 16))
+			continue;
+		if (get_unaligned_le64(entry + 32) <= end &&
+		    get_unaligned_le64(entry + 40) >= start)
+			return -EPROTO;
+	}
+	hba->link_diag_part_start = start;
+	hba->link_diag_part_blocks = end - start + 1;
+	hba->link_diag_partno = partno;
+	return 0;
+}
+#endif
+
+static int ufshcd_link_read_boot_b(struct ufs_hba *hba, const u8 *entries, u32 count, u8 *reference)
+{
+#ifdef CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u32 lba, i;
+	int ret;
+
+	if (!reference)
+		return -EINVAL;
+	ret = ufshcd_link_select_boot_b(hba, entries, count);
+	if (ret)
+		return ret;
+	ret = ufshcd_link_scsi_read(hba, READ_10, hba->link_diag_part_start, 1, &payload, NULL);
+	if (ret)
+		return ret;
+
+	if (memcmp(payload.data, "ANDROID!", 8))
+		ret = -EPROTO;
+	else
+		memcpy(reference, payload.data, SZ_4K);
+	ufshcd_link_free_payload(&payload);
+	if (ret)
+		return ret;
+
+	lba = ufshcd_link_read_lba(hba);
+	for (i = 0; i < UFS_LINK_BOOT_B_BLOCKS; i++) {
+		ret = ufshcd_link_scsi_read(hba, READ_10, lba + i, 1, &payload, NULL);
+		if (ret)
+			return ret;
+
+		memcpy(reference + i * SZ_4K, payload.data, SZ_4K);
+		ufshcd_link_free_payload(&payload);
+	}
+	dev_info(hba->dev, "ufs-uic-v73 direct boot_b part=%u block=%u lba=%u blocks=%u\n",
+		 hba->link_diag_partno, UFS_LINK_BOOT_B_BLOCK, lba, UFS_LINK_BOOT_B_BLOCKS);
+	return 0;
+#else
+	return 0;
+#endif
+}
+
+static int ufshcd_link_read_gpt_entries(struct ufs_hba *hba, const u8 *header, u32 last_lba,
+					u8 *reference)
+{
+	u64 first_usable = get_unaligned_le64(header + 40);
+	u64 entries_lba = get_unaligned_le64(header + 72);
+	u32 count = get_unaligned_le32(header + 80);
+	u32 entry_size = get_unaligned_le32(header + 84);
+	u32 bytes, blocks, expected_crc;
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	u8 *data;
+	int ret;
+
+	if (entries_lba != 2 || !count || count > 128 || entry_size != 128)
+		return -EPROTO;
+	bytes = count * entry_size;
+	blocks = DIV_ROUND_UP(bytes, SZ_4K);
+	if (first_usable < entries_lba + blocks || first_usable > last_lba)
+		return -EPROTO;
+
+	expected_crc = get_unaligned_le32(header + 88);
+	dev_info(hba->dev, "ufs-uic-v58 GPT entry-array read blocks=%u crc_bytes=%u\n",
+		 blocks, bytes);
+	ret = ufshcd_link_scsi_read(hba, READ_10, 2, blocks, &payload, NULL);
+	if (ret)
+		return ret;
+
+	data = payload.data;
+
+	ret = ~crc32_le(~0U, data, bytes) == expected_crc ? 0 : -EBADMSG;
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG))
+		ret = ufshcd_link_validate_scan_layout(hba, header, data, count, blocks, last_lba);
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_SCAN_DIAG)) {
+		ret = ufshcd_link_read_backup_gpt(hba, header, last_lba, blocks);
+		dev_info(hba->dev, "ufs-uic-v71 backup GPT header result=%d\n", ret);
+	}
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_PARTITION_READ_DIAG))
+		ret = ufshcd_link_read_boot_b(hba, data, count, reference);
+	ufshcd_link_free_payload(&payload);
+	return ret;
+}
+
+static int ufshcd_link_read_gpt_header(struct ufs_hba *hba, u32 last_lba, u8 *reference)
+{
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	int ret;
+
+	ret = ufshcd_link_scsi_read(hba, READ_10, 1, 1, &payload, NULL);
+	if (!ret)
+		ret = ufshcd_link_validate_gpt_header(payload.data, 1);
+	dev_info(hba->dev, "ufs-uic-v57 READ(10) LUN 0 LBA 1 GPT header result=%d\n", ret);
+
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_ENTRIES_DIAG)) {
+		ret = ufshcd_link_read_gpt_entries(hba, payload.data, last_lba, reference);
+		dev_info(hba->dev, "ufs-uic-v58 READ(10) LUN 0 LBA 2 GPT entries result=%d\n", ret);
+	}
+	if (!ret && reference && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_RO_DISK_READ_DIAG))
+		memcpy(reference, payload.data, SZ_4K);
+	return ret;
+}
+
+static int ufshcd_link_check_lun_list(struct ufs_hba *hba, const struct ufs_link_payload *payload)
+{
+	DECLARE_BITMAP(luns, UFS_UPIU_MAX_UNIT_NUM_ID + 1);
+	const u8 *entry = payload->data + UFS_LINK_LUN_HEADER_LEN;
+	u32 list_bytes, offset;
+
+	if (payload->received < UFS_LINK_LUN_HEADER_LEN)
+		return -EPROTO;
+	list_bytes = get_unaligned_be32(payload->data);
+	if (!list_bytes || list_bytes > payload->received - UFS_LINK_LUN_HEADER_LEN ||
+	    list_bytes % sizeof(struct scsi_lun))
+		return -EPROTO;
+
+	bitmap_zero(luns, UFS_UPIU_MAX_UNIT_NUM_ID + 1);
+	for (offset = 0; offset < list_bytes; offset += sizeof(struct scsi_lun)) {
+		const u8 *lun = entry + offset;
+
+		if (lun[0] || lun[1] > UFS_UPIU_MAX_UNIT_NUM_ID ||
+		    memchr_inv(lun + 2, 0, sizeof(struct scsi_lun) - 2) ||
+		    test_and_set_bit(lun[1], luns))
+			return -EPROTO;
+	}
+	if (!test_bit(0, luns))
+		return -ENODEV;
+
+	dev_info(hba->dev, "ufs-uic-v60 REPORT LUNS bytes=%u list_bytes=%u luns=%*pbl\n",
+		 payload->received, list_bytes, UFS_UPIU_MAX_UNIT_NUM_ID + 1, luns);
+	return 0;
+}
+
+static int ufshcd_link_report_luns(struct ufs_hba *hba)
+{
+	struct ufs_link_payload payload __free(ufshcd_link_payload) = {};
+	int ret;
+
+	ret = ufshcd_link_scsi_read(hba, REPORT_LUNS, 0, 0, &payload, NULL);
+	if (ret)
+		return ret;
+
+	ret = ufshcd_link_check_lun_list(hba, &payload);
+	ufshcd_link_free_payload(&payload);
+	return ret;
+}
+
+static int ufshcd_link_query_refclk(struct ufs_hba *hba, u8 *reference)
+{
+	u32 status, value = 0, logical_block_size = 0, last_lba = 0;
+	int ret;
+
+	if (!hba->lsdb_sup || hba->mcq_enabled ||
+	    hba->dev_ref_clk_freq != REF_CLK_FREQ_38_4_MHZ)
+		return -EOPNOTSUPP;
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL) ||
+	    ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP))
+		return -EBUSY;
+
+	status = ufshcd_readl(hba, REG_CONTROLLER_STATUS);
+	if (!(status & DEVICE_PRESENT) || !(status & UTP_TRANSFER_REQ_LIST_READY))
+		return -EHOSTDOWN;
+
+	/* No completion is dispatched through the normal SCSI tag path. */
+	ufshcd_disable_intr(hba, UTP_TRANSFER_REQ_COMPL);
+	synchronize_irq(hba->irq);
+	ufshcd_writel(hba, lower_32_bits(hba->utrdl_dma_addr),
+		      REG_UTP_TRANSFER_REQ_LIST_BASE_L);
+	ufshcd_writel(hba, upper_32_bits(hba->utrdl_dma_addr),
+		      REG_UTP_TRANSFER_REQ_LIST_BASE_H);
+	ufshcd_writel(hba, UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT,
+		      REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) !=
+	    UTP_TRANSFER_REQ_LIST_RUN_STOP_BIT)
+		return -EIO;
+
+	ret = ufshcd_link_query_submit(hba, UPIU_QUERY_OPCODE_NOP, &value);
+	if (!ret)
+		ret = ufshcd_link_query_submit(hba, UPIU_QUERY_OPCODE_READ_ATTR, &value);
+	if (!ret) {
+		dev_info(hba->dev, "ufs-uic-v48 bRefClkFreq=%#x expected=%#x (38400000 Hz)\n",
+			 value, REF_CLK_FREQ_38_4_MHZ);
+		if (value != REF_CLK_FREQ_38_4_MHZ)
+			ret = -EINVAL;
+	}
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_DEVICE_INIT_DIAG))
+		ret = ufshcd_link_query_device_init(hba);
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_SCSI_INQUIRY_DIAG)) {
+		ret = ufshcd_link_inquiry(hba);
+		dev_info(hba->dev, "ufs-uic-v50 INQUIRY result=%d\n", ret);
+	}
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_CAPACITY_DIAG)) {
+		ret = ufshcd_link_read_capacity(hba, &logical_block_size, &last_lba);
+		dev_info(hba->dev, "ufs-uic-v53 READ CAPACITY(10) result=%d\n", ret);
+	}
+#ifdef CONFIG_SCSI_UFS_MALIBU_RO_DISK_DIAG
+	if (!ret && logical_block_size == SZ_4K)
+		hba->link_diag_ro_blocks = (u64)last_lba + 1;
+#endif
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_LBA0_DIAG)) {
+		ret = ufshcd_link_read_lba0(hba, logical_block_size);
+		dev_info(hba->dev, "ufs-uic-v56 READ(10) result=%d\n", ret);
+	}
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_GPT_HEADER_DIAG))
+		ret = ufshcd_link_read_gpt_header(hba, last_lba, reference);
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_REPORT_LUNS_DIAG)) {
+		ret = ufshcd_link_report_luns(hba);
+		dev_info(hba->dev, "ufs-uic-v60 REPORT LUNS result=%d\n", ret);
+	}
+
+	ufshcd_writel(hba, 0, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP);
+	if (ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_LIST_RUN_STOP) && !ret)
+		ret = -EIO;
+	return ret;
+}
+
+static int ufshcd_link_run_diagnostics(struct ufs_hba *hba)
+{
+	u8 *reference __free(kfree_sensitive) = NULL;
+	int ret;
+
+	if (IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_BLOCK_READ_DIAG)) {
+		reference = kmalloc(ufshcd_link_read_blocks() * SZ_4K, GFP_KERNEL);
+		if (!reference)
+			return -ENOMEM;
+	}
+
+	ret = ufshcd_link_query_refclk(hba, reference);
+	dev_info(hba->dev, "ufs-uic-v48 device query result=%d\n", ret);
+	if (!ret && IS_ENABLED(CONFIG_SCSI_UFS_MALIBU_HOST_REGISTRATION_DIAG)) {
+		ret = ufshcd_link_probe_scsi_host(hba, reference);
+		dev_info(hba->dev, "ufs-uic-v59 SCSI host lifecycle ret=%d\n", ret);
+	}
+	return ret;
+}
+
 /**
- * ufshcd_init - Driver initialization routine
+ * ufshcd_init_common - Driver initialization routine
  * @hba: per-adapter instance
  * @mmio_base: base register address
  * @irq: Interrupt line of device
+ * @link_only: Test the UIC link and release the HBA without registering storage
+ * @report: If set, test Hibern8 and report both results before cleanup
  *
  * Return: 0 on success; < 0 on failure.
  */
-int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+static int ufshcd_init_common(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq,
+			      bool link_only,
+			      void (*report)(struct ufs_hba *hba, int link_err, int hibern8_err))
 {
-	int err;
+	bool abort_init = false, exit_hba = false;
+	int err, hibern8_err = -ECANCELED;
 	struct Scsi_Host *host = hba->host;
 	struct device *dev = hba->dev;
 
@@ -11210,14 +12835,20 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	 */
 	hba->vcc_off_delay_us = 2000;
 
-	err = ufshcd_hba_init(hba);
+	err = ufshcd_hba_init(hba, link_only);
 	if (err)
 		goto out_error;
 
 	/* Read capabilities registers */
-	err = ufshcd_hba_capabilities(hba);
+	err = ufshcd_hba_capabilities(hba, link_only);
 	if (err)
 		goto out_disable;
+
+	if (hba->link_query_only && (!link_only || !report || !hba->lsdb_sup ||
+				     hba->nutrs <= UFSHCD_NUM_RESERVED)) {
+		err = -EOPNOTSUPP;
+		goto out_disable;
+	}
 
 	/* Get UFS version supported by the controller */
 	hba->ufs_version = ufshcd_get_ufs_version(hba);
@@ -11231,15 +12862,14 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		goto out_disable;
 	}
 
-	/* Allocate memory for host memory space */
-	err = ufshcd_memory_alloc(hba);
-	if (err) {
-		dev_err(hba->dev, "Memory allocation failed\n");
-		goto out_disable;
+	if (!link_only || hba->link_query_only) {
+		err = ufshcd_memory_alloc(hba);
+		if (err) {
+			dev_err(hba->dev, "Memory allocation failed\n");
+			goto out_disable;
+		}
+		ufshcd_host_memory_configure(hba);
 	}
-
-	/* Configure LRB */
-	ufshcd_host_memory_configure(hba);
 
 	host->can_queue = hba->nutrs - UFSHCD_NUM_RESERVED;
 	/*
@@ -11315,9 +12945,10 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	}
 
 	/* Reset the attached device */
-	ufshcd_device_reset(hba);
-
-	ufshcd_init_crypto(hba);
+	if (!link_only) {
+		ufshcd_device_reset(hba);
+		ufshcd_init_crypto(hba);
+	}
 
 	/* Host controller enable */
 	err = ufshcd_hba_enable(hba);
@@ -11325,7 +12956,21 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		dev_err(hba->dev, "Host controller enable failed\n");
 		ufshcd_print_evt_hist(hba);
 		ufshcd_print_host_state(hba);
-		goto out_disable;
+		goto out_abort_init;
+	}
+
+	if (link_only) {
+		ufshcd_set_ufs_dev_active(hba);
+		hba->ufshcd_state = UFSHCD_STATE_RESET;
+		err = ufshcd_link_startup(hba, false);
+		if (report) {
+			dev_info(dev, "UIC link test result %d\n", err);
+			if (!err && hba->link_query_only)
+				err = ufshcd_link_run_diagnostics(hba);
+			if (!err)
+				hibern8_err = ufshcd_probe_hibern8(hba);
+		}
+		goto out_abort_init;
 	}
 
 	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work, ufshcd_rpm_dev_flush_recheck_work);
@@ -11339,7 +12984,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
@@ -11357,9 +13002,9 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 
-	err = ufshcd_link_startup(hba);
+	err = ufshcd_link_startup(hba, true);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11376,23 +13021,23 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	err = ufshcd_post_device_init(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
@@ -11412,13 +13057,67 @@ initialized:
 		ufshcd_pm_qos_init(hba);
 	return 0;
 
+out_abort_init:
+	abort_init = true;
 out_disable:
-	hba->is_irq_enabled = false;
-	ufshcd_hba_exit(hba);
+	exit_hba = true;
 out_error:
+	if (report) {
+		report(hba, err, hibern8_err);
+		if (!err)
+			err = hibern8_err;
+	}
+	if (abort_init)
+		ufshcd_abort_init(hba, link_only);
+	if (exit_hba)
+		ufshcd_hba_exit(hba, link_only);
 	return err > 0 ? -EIO : err;
 }
+
+int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+{
+	return ufshcd_init_common(hba, mmio_base, irq, false, NULL);
+}
 EXPORT_SYMBOL_GPL(ufshcd_init);
+
+/**
+ * ufshcd_probe_link - Run a synchronous UIC link test
+ * @hba: Allocated host with powered suppliers
+ * @mmio_base: HCI register base
+ * @irq: HCI interrupt
+ *
+ * Release the controller and its IRQ before returning. No transfer queues
+ * or SCSI host are started. The caller owns the platform resource lifetime.
+ */
+int ufshcd_probe_link(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+{
+	return ufshcd_init_common(hba, mmio_base, irq, true, NULL);
+}
+EXPORT_SYMBOL_GPL(ufshcd_probe_link);
+
+/**
+ * ufshcd_probe_link_hibern8 - Run a synchronous UIC link and Hibern8 test
+ * @hba: Allocated host with powered suppliers
+ * @mmio_base: HCI register base
+ * @irq: HCI interrupt
+ * @report: Required callback that may sleep. Called once before cleanup with
+ *          the link error and the Hibern8 error, or -ECANCELED if skipped.
+ *          The HBA may only be partially initialized after a link error.
+ *
+ * Enter Hibern8 only after link startup. The controller and IRQ remain live
+ * through @report after successful tests. No transfer queues are started.
+ *
+ * Return: Zero on success, or the first error.
+ */
+int ufshcd_probe_link_hibern8(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq,
+			      void (*report)(struct ufs_hba *hba, int link_err, int hibern8_err))
+{
+	if (!report)
+		return -EINVAL;
+
+	return ufshcd_init_common(hba, mmio_base, irq, true, report);
+}
+EXPORT_SYMBOL_GPL(ufshcd_probe_link_hibern8);
 
 void ufshcd_resume_complete(struct device *dev)
 {

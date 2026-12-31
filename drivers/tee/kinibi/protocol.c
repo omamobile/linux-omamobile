@@ -13,6 +13,7 @@
  * GNU General Public License for more details.
  */
 
+#include "main.h"
 #include "protocol_common.h"
 #include "protocol.h"
 

@@ -303,6 +303,7 @@ struct mtk_apu_mdw {
 	u32 bad_msgs;
 	/* APUMMU session stable table (session id is the apu pointer). */
 	struct ammu_stable_info apummu_tbl;
+	u32 apummu_chunk_refs[2][32];
 	spinlock_t apummu_lock;
 	/*
 	 * Optional apu-apummu-rpmsg handshake results. TODO: use these remote

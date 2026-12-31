@@ -34,6 +34,7 @@ properties:
 
 required:
   - compatible
+  - interrupts
   - trustonic,real-drv
 
 additionalProperties: false

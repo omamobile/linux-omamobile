@@ -15,17 +15,20 @@
  *  - powers the sensor from vdd-supply and pulses reset-gpios;
  *  - counts interrupts and wakes poll()/read() waiters (threaded IRQ);
  *  - sends a one-byte event to the last netlink protocol 30 listener;
- *  - optionally proxies SPI transfers to /dev/jiiov_fp (JIIOV_FP_IOC_*)
- *    so the sensor can be probed from userspace before TEE works;
  *  - accepts the stock anc_fps_mmi.ko 0x61xx ioctls that the vendor
- *    anc.hal.so issues (magic 'a', including 0x40106112 and 0x80016113).
+ *    anc.hal.so issues (magic 'a', including 0x40106112 and 0x80016113),
+ *    including the refcounted SPI1 clock hold requested around secure-world
+ *    DrSpi transfers.
  *
  * The stock sysfs attributes (pinctl_set, device_power, hw_reset, irq_set,
  * netlink_event, resource_set) are not implemented; the observed vendor
  * anc.hal.so uses only the ioctls.  No images or templates pass through
- * this driver.
+ * this driver.  Normal-world SPI transfers are not exposed: stock SPI1 is
+ * marked tee-only and the secure world (DrSpi) performs the sensor
+ * transfers once Kinibi is up.
  */
 
+#include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
@@ -39,6 +42,7 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/poll.h>
+#include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/skbuff.h>
@@ -53,7 +57,6 @@
 #define JIIOV_FP_NETLINK_MAX	31
 #define JIIOV_FP_NET_EVENT_IRQ	1
 #define JIIOV_FP_NETLINK_MSG_SIZE 32
-#define JIIOV_FP_MAX_XFER	4096
 #define JIIOV_FP_RESET_SETTLE_MS 5
 
 struct jiiov_fp {
@@ -73,13 +76,16 @@ struct jiiov_fp {
 
 	struct mutex lock;	/* protects power, users, irq state, counters */
 	wait_queue_head_t readq;
+	wait_queue_head_t users_wq;
 	unsigned int users;
+	unsigned int clk_holds;
 	u32 irq_count;
 	u32 last_read;
 	u32 reset_count;
 	bool powered;
 	bool irq_enabled;
 	bool irq_masked;
+	bool removing;
 	char product_id[17];
 };
 
@@ -96,6 +102,8 @@ static void jiiov_fp_nl_input(struct sk_buff *skb)
 {
 	const struct nlmsghdr *nlh;
 
+	if (!netlink_capable(skb, CAP_SYS_ADMIN))
+		return;
 	if (skb->len < NLMSG_HDRLEN)
 		return;
 	nlh = nlmsg_hdr(skb);
@@ -228,54 +236,39 @@ static void jiiov_fp_fill_status(struct jiiov_fp *fp,
 	st->reset_count = fp->reset_count;
 }
 
-static int jiiov_fp_spi_xfer(struct jiiov_fp *fp,
-			     struct jiiov_fp_spi_xfer *xfer)
+static int jiiov_fp_clk_open_locked(struct jiiov_fp *fp)
 {
-	struct spi_transfer t = { };
-	struct spi_message msg;
-	u8 *tx = NULL;
-	u8 *rx = NULL;
+	struct device *ctrl_dev = fp->spi->controller->dev.parent;
 	int ret;
 
-	if (!xfer->len || xfer->len > JIIOV_FP_MAX_XFER)
-		return -EINVAL;
-	if (!xfer->tx_buf && !xfer->rx_buf)
-		return -EINVAL;
-	if (!fp->powered)
+	if (!ctrl_dev)
 		return -ENODEV;
 
-	if (xfer->tx_buf) {
-		tx = memdup_user((void __user *)(unsigned long)xfer->tx_buf,
-				 xfer->len);
-		if (IS_ERR(tx))
-			return PTR_ERR(tx);
+	ret = pm_runtime_get_sync(ctrl_dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(ctrl_dev);
+		return ret;
 	}
-	if (xfer->rx_buf) {
-		rx = kzalloc(xfer->len, GFP_KERNEL);
-		if (!rx) {
-			kfree(tx);
-			return -ENOMEM;
-		}
-	}
+	fp->clk_holds++;
+	return 0;
+}
 
-	t.tx_buf = tx;
-	t.rx_buf = rx;
-	t.len = xfer->len;
-	if (xfer->speed_hz)
-		t.speed_hz = min_t(u32, xfer->speed_hz,
-				   fp->spi->max_speed_hz);
+static void jiiov_fp_clk_close_locked(struct jiiov_fp *fp)
+{
+	struct device *ctrl_dev = fp->spi->controller->dev.parent;
 
-	spi_message_init(&msg);
-	spi_message_add_tail(&t, &msg);
-	ret = spi_sync(fp->spi, &msg);
-	if (!ret && rx && copy_to_user((void __user *)(unsigned long)xfer->rx_buf,
-				       rx, xfer->len))
-		ret = -EFAULT;
+	if (!fp->clk_holds)
+		return;
 
-	kfree(tx);
-	kfree(rx);
+	fp->clk_holds--;
+	if (!fp->clk_holds && ctrl_dev)
+		pm_runtime_put(ctrl_dev);
+}
 
-	return ret;
+static void jiiov_fp_clk_release_all_locked(struct jiiov_fp *fp)
+{
+	while (fp->clk_holds)
+		jiiov_fp_clk_close_locked(fp);
 }
 
 static long jiiov_fp_stock_ioctl(struct jiiov_fp *fp, unsigned int cmd,
@@ -303,7 +296,10 @@ static long jiiov_fp_stock_ioctl(struct jiiov_fp *fp, unsigned int cmd,
 		WRITE_ONCE(fp->irq_masked, false);
 		return 0;
 	case JIIOV_FP_STOCK_IOC_OPEN_SPI_CLK:
+		return jiiov_fp_clk_open_locked(fp);
 	case JIIOV_FP_STOCK_IOC_CLOSE_SPI_CLK:
+		jiiov_fp_clk_close_locked(fp);
+		return 0;
 	case JIIOV_FP_STOCK_IOC_CLEAR_TP_FLAG:
 	case JIIOV_FP_STOCK_IOC_WAKE_LOCK:
 	case JIIOV_FP_STOCK_IOC_WAKE_UNLOCK:
@@ -347,7 +343,6 @@ static long jiiov_fp_ioctl(struct file *file, unsigned int cmd,
 					    misc);
 	void __user *uarg = (void __user *)arg;
 	struct jiiov_fp_status st;
-	struct jiiov_fp_spi_xfer xfer;
 	long ret = 0;
 
 	if (_IOC_TYPE(cmd) == JIIOV_FP_STOCK_IOC_MAGIC) {
@@ -381,13 +376,6 @@ static long jiiov_fp_ioctl(struct file *file, unsigned int cmd,
 		jiiov_fp_fill_status(fp, &st);
 		if (copy_to_user(uarg, &st, sizeof(st)))
 			ret = -EFAULT;
-		break;
-	case JIIOV_FP_IOC_SPI_XFER:
-		if (copy_from_user(&xfer, uarg, sizeof(xfer))) {
-			ret = -EFAULT;
-			break;
-		}
-		ret = jiiov_fp_spi_xfer(fp, &xfer);
 		break;
 	default:
 		ret = -ENOTTY;
@@ -454,6 +442,10 @@ static int jiiov_fp_open(struct inode *inode, struct file *file)
 	int ret = 0;
 
 	mutex_lock(&fp->lock);
+	if (fp->removing) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (!fp->users) {
 		ret = jiiov_fp_power_on_locked(fp);
 		if (ret)
@@ -475,7 +467,9 @@ static int jiiov_fp_release(struct inode *inode, struct file *file)
 	mutex_lock(&fp->lock);
 	if (fp->users && !--fp->users) {
 		jiiov_fp_irq_enable(fp, false);
+		jiiov_fp_clk_release_all_locked(fp);
 		jiiov_fp_power_off_locked(fp);
+		wake_up_all(&fp->users_wq);
 	}
 	mutex_unlock(&fp->lock);
 
@@ -496,23 +490,42 @@ static void jiiov_fp_nl_release(void *data)
 {
 	struct jiiov_fp *fp = data;
 
-	/* Stop the threaded handler before tearing its netlink target down. */
-	mutex_lock(&fp->lock);
-	if (fp->irq_enabled) {
-		disable_irq(fp->irq);
-		fp->irq_enabled = false;
-	}
-	mutex_unlock(&fp->lock);
+	if (!fp->nl_sk)
+		return;
+
 	spin_lock_bh(&jiiov_fp_nl_lock);
-	jiiov_fp_dev = NULL;
+	if (jiiov_fp_dev == fp)
+		jiiov_fp_dev = NULL;
 	spin_unlock_bh(&jiiov_fp_nl_lock);
 	netlink_kernel_release(fp->nl_sk);
 	fp->nl_sk = NULL;
 }
 
-static void jiiov_fp_misc_deregister(void *data)
+static void jiiov_fp_teardown(void *data)
 {
-	misc_deregister(data);
+	struct jiiov_fp *fp = data;
+
+	/*
+	 * Stop new opens, remove the device node, and wait for every open
+	 * file to release before devres frees fp.  This also covers removal
+	 * of the parent SPI controller while /dev/jiiov_fp is held open.
+	 */
+	mutex_lock(&fp->lock);
+	fp->removing = true;
+	mutex_unlock(&fp->lock);
+
+	misc_deregister(&fp->misc);
+
+	wait_event(fp->users_wq, READ_ONCE(fp->users) == 0);
+
+	mutex_lock(&fp->lock);
+	if (fp->irq_enabled) {
+		disable_irq(fp->irq);
+		fp->irq_enabled = false;
+	}
+	jiiov_fp_clk_release_all_locked(fp);
+	jiiov_fp_power_off_locked(fp);
+	mutex_unlock(&fp->lock);
 }
 
 static int jiiov_fp_probe(struct spi_device *spi)
@@ -543,6 +556,7 @@ static int jiiov_fp_probe(struct spi_device *spi)
 	spi_set_drvdata(spi, fp);
 	mutex_init(&fp->lock);
 	init_waitqueue_head(&fp->readq);
+	init_waitqueue_head(&fp->users_wq);
 
 	fp->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(fp->reset))
@@ -617,8 +631,7 @@ static int jiiov_fp_probe(struct spi_device *spi)
 	ret = misc_register(&fp->misc);
 	if (ret)
 		return ret;
-	ret = devm_add_action_or_reset(dev, jiiov_fp_misc_deregister,
-				       &fp->misc);
+	ret = devm_add_action_or_reset(dev, jiiov_fp_teardown, fp);
 	if (ret)
 		return ret;
 

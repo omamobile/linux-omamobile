@@ -217,6 +217,13 @@
 				 <PINMUX_GPIO142__FUNC_SDA8>;
 		};
 	};
+
+	camera_pins_i2c10: camera-pins-i2c10-pins {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO145__FUNC_SCL10>,
+				 <PINMUX_GPIO146__FUNC_SDA10>;
+		};
+	};
 };
 
 /* --------------------------------------------------------------------------
@@ -627,6 +634,10 @@
 };
 
 &oulu_i2c10 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&camera_pins_i2c10>;
+
 	/* Camera PMIC 2: front and tele DVDD/AVDD */
 	aw37004_2nd: pmic@28 {
 		compatible = "awinic,aw37004-2nd";

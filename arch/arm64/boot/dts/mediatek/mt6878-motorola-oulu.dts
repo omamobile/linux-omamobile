@@ -269,6 +269,63 @@
 	power-domain@2 { status = "okay"; }; /* AUDIO */
 };
 
+/*
+ * Bring-up enable for the four-camera subsystem with VCMs and
+ * SENINF/CAMSV pipeline; not runtime-validated end to end on oulu yet.
+ */
+&oulu_i2c2 { status = "okay"; };
+&oulu_i2c3 { status = "okay"; };
+&oulu_i2c4 { status = "okay"; };
+&oulu_i2c7 { status = "okay"; };
+&oulu_i2c8 { status = "okay"; };
+&oulu_i2c10 { status = "okay"; };
+&cam_ext_1v35 { status = "okay"; };
+&cam_iovdd_ldo { status = "okay"; };
+&cam_rm_avdd_ldo { status = "okay"; };
+&cam_rm_afdd_ldo { status = "okay"; };
+&cam_ft_afdd_ldo { status = "okay"; };
+&cam_rw_afdd_ldo { status = "okay"; };
+&cam_oisvdd_ldo { status = "okay"; };
+&cam_oidvin_ldo { status = "okay"; };
+&aw37004 { status = "okay"; };
+&aw37004_2nd { status = "okay"; };
+&sensor0 { status = "okay"; };
+&sensor1 { status = "okay"; };
+&sensor2 { status = "okay"; };
+&sensor4 { status = "okay"; };
+&camera_af_main { status = "okay"; };
+&camera_af_front { status = "okay"; };
+&camera_af_uw { status = "okay"; };
+&camera_ois_tele { status = "okay"; };
+&camsys_main { status = "okay"; };
+&mminfra_config { status = "okay"; };
+&smi_common_disp { status = "okay"; };
+&smi_common_gce { status = "okay"; };
+&smi_larb_gce { status = "okay"; };
+&smi_larb29 { status = "okay"; };
+&disp_iommu {
+	status = "okay";
+	table_id = <0>;
+};
+&gce { status = "okay"; };
+&seninf { status = "okay"; };
+&seninf_csi_port_0 { status = "okay"; };
+&seninf_csi_port_1 { status = "okay"; };
+&seninf_csi_port_2 { status = "okay"; };
+&seninf_csi_port_3 { status = "okay"; };
+&camsv5 {
+	status = "okay";
+	mediatek,seninf = <&seninf_csi_port_0>, <&seninf_csi_port_1>,
+			  <&seninf_csi_port_2>, <&seninf_csi_port_3>;
+};
+&spm {
+	power-domain@3 { status = "okay"; }; /* CSI_RX */
+	power-domain@10 {
+		status = "okay"; /* CAM_VCORE */
+		power-domain@13 { status = "okay"; }; /* CAM_MAIN */
+	};
+};
+
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
 /* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {

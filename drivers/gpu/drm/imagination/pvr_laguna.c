@@ -2331,6 +2331,9 @@ int pvr_laguna_translate_cmd_frag(struct pvr_job *job)
 	dst->cmd_shared.frame_num = src->cmd_shared.cmn.frame_num;
 	dst->cmd_shared.hwrt_data_fw_addr = src->cmd_shared.hwrt_data_fw_addr;
 	dst->usc_pixel_output_ctrl = src->regs.usc_pixel_output_ctrl;
+	static_assert(sizeof(dst->usc_clear_register) == sizeof(src->regs.usc_clear_register));
+	memcpy(dst->usc_clear_register, src->regs.usc_clear_register,
+	       sizeof(dst->usc_clear_register));
 	dst->isp_bgobjdepth = src->regs.isp_bgobjdepth;
 	dst->isp_bgobjvals = src->regs.isp_bgobjvals;
 	/* +0x3c/+0x40 MSAA sample-count enum: 0=1x, 1=2x, 2=4x, 3=8x. */

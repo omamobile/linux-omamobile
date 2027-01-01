@@ -254,7 +254,7 @@ static_assert(offsetof(struct pvr_laguna_fwif_cmdta, tail_meta) == 0xa8);
 struct pvr_laguna_fwif_cmd3d {
 	struct pvr_laguna_fwif_cmd_shared cmd_shared;
 	u32 usc_pixel_output_ctrl;
-	u8 reserved_14[0x20];
+	u32 usc_clear_register[8];
 	u32 isp_bgobjdepth;
 	u32 isp_bgobjvals;
 	u32 isp_bgobjvals_pipe[2];
@@ -303,6 +303,7 @@ struct pvr_laguna_fwif_cmd3d {
 static_assert(sizeof(struct pvr_laguna_fwif_cmd3d) == 0x248);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, cmd_shared.hwrt_data_fw_addr) == 0x04);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, usc_pixel_output_ctrl) == 0x10);
+static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, usc_clear_register) == 0x14);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, isp_bgobjdepth) == 0x34);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, isp_bgobjvals) == 0x38);
 static_assert(offsetof(struct pvr_laguna_fwif_cmd3d, isp_bgobjvals_pipe) == 0x3c);

@@ -130,6 +130,7 @@ struct seninf_ctx {
 
 	/* flags */
 	unsigned int streaming:1;
+	unsigned int removing:1;
 
 	int cphy_settle_delay_dt;
 	int dphy_settle_delay_dt;

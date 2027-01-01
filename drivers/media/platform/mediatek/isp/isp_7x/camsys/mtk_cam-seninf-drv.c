@@ -465,7 +465,7 @@ static int mtk_cam_seninf_get_fmt(struct v4l2_subdev *sd,
 
 static int config_hw(struct seninf_ctx *ctx)
 {
-	int i, intf, skip_mux_ctrl;
+	int i, intf, skip_mux_ctrl, ret;
 	int hs_pol, vs_pol, vc_sel, dt_sel, dt_en;
 	struct seninf_vcinfo *vcinfo;
 	struct seninf_vc *vc;
@@ -478,12 +478,15 @@ static int config_hw(struct seninf_ctx *ctx)
 
 	mtk_cam_seninf_set_vc(ctx, intf, vcinfo);
 
-	mtk_cam_seninf_set_csi_mipi(ctx);
+	ret = mtk_cam_seninf_set_csi_mipi(ctx);
+	if (ret)
+		return ret;
 
 	/* should set false */
 	hs_pol = 0;
 	vs_pol = 0;
 
+	/* allocate every mux before touching hardware so errors are clean */
 	for (i = 0; i < vcinfo->cnt; i++) {
 		vc = &vcinfo->vc[i];
 
@@ -500,7 +503,6 @@ static int config_hw(struct seninf_ctx *ctx)
 			mux = mtk_cam_seninf_mux_get_pref(ctx,
 							  g_seninf_cfg->pref_mux_num);
 		}
-		skip_mux_ctrl = 0;
 
 		if (!mux) {
 			mtk_cam_seninf_release_mux(ctx);
@@ -508,6 +510,11 @@ static int config_hw(struct seninf_ctx *ctx)
 		}
 
 		vc->mux = mux->idx;
+	}
+
+	for (i = 0; i < vcinfo->cnt; i++) {
+		vc = &vcinfo->vc[i];
+		skip_mux_ctrl = 0;
 
 		if (!skip_mux_ctrl) {
 			mtk_cam_seninf_mux(ctx, vc->mux);
@@ -723,10 +730,12 @@ static int debug_err_detect_initialize(struct seninf_ctx *ctx)
 	return 0;
 }
 
-static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+static int __seninf_s_stream(struct seninf_ctx *ctx, int enable)
 {
-	int ret;
-	struct seninf_ctx *ctx = sd_to_ctx(sd);
+	int ret = 0;
+
+	if (enable && ctx->removing)
+		return -ENODEV;
 
 	if (ctx->streaming == enable)
 		return 0;
@@ -768,7 +777,7 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		if (ret) {
 			dev_err(ctx->dev, "failed to configure seninf: %d\n",
 				ret);
-			goto err_off;
+			goto err_put;
 		}
 
 		ret = v4l2_subdev_enable_streams(ctx->sensor_sd,
@@ -776,7 +785,7 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 		if (ret) {
 			dev_err(ctx->dev, "sensor stream-on failed: %d\n",
 				ret);
-			goto err_off;
+			goto err_disable;
 		}
 
 	} else {
@@ -791,19 +800,30 @@ static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
 
 		mtk_cam_seninf_set_idle(ctx);
 		mtk_cam_seninf_release_mux(ctx);
-
-		mtk_cam_seninf_poweroff(ctx);
-		pm_runtime_put_sync(ctx->dev);
+		goto err_put;
 	}
 
 	ctx->streaming = enable;
 	return 0;
 
-err_off:
+err_disable:
 	mtk_cam_seninf_set_idle(ctx);
 	mtk_cam_seninf_release_mux(ctx);
+err_put:
 	mtk_cam_seninf_poweroff(ctx);
 	pm_runtime_put_sync(ctx->dev);
+	return ret;
+}
+
+static int seninf_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct seninf_ctx *ctx = sd_to_ctx(sd);
+	int ret;
+
+	mutex_lock(&ctx->mutex);
+	ret = __seninf_s_stream(ctx, enable);
+	mutex_unlock(&ctx->mutex);
+
 	return ret;
 }
 
@@ -842,6 +862,8 @@ static int seninf_link_setup(struct media_entity *entity,
 	if (!ctx)
 		return -EINVAL;
 
+	mutex_lock(&ctx->mutex);
+
 	if (local->flags & MEDIA_PAD_FL_SOURCE) {
 		if (flags & MEDIA_LNK_FL_ENABLED) {
 			if (!mtk_cam_seninf_get_vc_by_pad(ctx, local->index)) {
@@ -859,6 +881,8 @@ static int seninf_link_setup(struct media_entity *entity,
 			mtk_cam_seninf_get_vcinfo(ctx);
 		}
 	}
+
+	mutex_unlock(&ctx->mutex);
 
 	return 0;
 }
@@ -887,6 +911,12 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 	dev_info(ctx->dev, "[%s] %s bound, bus_type:%d, lanes:%d\n",
 		 __func__, sd->entity.name, s_asd->bus_type, s_asd->lanes);
 
+	mutex_lock(&ctx->mutex);
+	if (ctx->removing) {
+		mutex_unlock(&ctx->mutex);
+		return -ENODEV;
+	}
+
 	ctx->is_cphy = (s_asd->bus_type == V4L2_MBUS_CSI2_CPHY);
 	ctx->num_data_lanes = s_asd->lanes;
 
@@ -909,12 +939,15 @@ static int seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		goto err_clear_sensor;
 	}
 
+	mutex_unlock(&ctx->mutex);
+
 	return 0;
 
 err_clear_sensor:
 	ctx->sensor_sd = NULL;
 	ctx->sensor_pad_idx = 0;
 	ctx->vcinfo.cnt = 0;
+	mutex_unlock(&ctx->mutex);
 	return ret;
 }
 
@@ -972,7 +1005,7 @@ static int seninf_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 		dev_info(ctx->dev, "%s open_refcnt %d\n",
 			 __func__, ctx->open_refcnt);
 		if (ctx->streaming)
-			seninf_s_stream(&ctx->subdev, 0);
+			__seninf_s_stream(ctx, 0);
 	}
 
 	mutex_unlock(&ctx->mutex);
@@ -1040,6 +1073,7 @@ static int seninf_parse_fwnode(struct device *dev,
 	struct v4l2_fwnode_endpoint vep = {
 		.bus_type = V4L2_MBUS_CSI2_DPHY, /* CDPHY only */
 	};
+	bool found = false;
 	int ret = 0;
 
 	fwnode_graph_for_each_endpoint(dev_fwnode(dev), fwnode) {
@@ -1068,10 +1102,17 @@ static int seninf_parse_fwnode(struct device *dev,
 		ret = seninf_parse_endpoint(dev, &vep, s_asd);
 		if (ret < 0)
 			break;
+
+		found = true;
 	}
 
 	if (fwnode)
 		fwnode_handle_put(fwnode);
+
+	if (!ret && !found) {
+		dev_err(dev, "no valid sensor endpoint\n");
+		ret = -EINVAL;
+	}
 
 	return ret;
 }
@@ -1128,8 +1169,10 @@ static int register_subdev(struct seninf_ctx *ctx)
 	 */
 	v4l2_async_subdev_nf_init(notifier, sd);
 	ret = seninf_parse_fwnode(dev, notifier);
-	if (ret < 0)
-		dev_info(dev, "no endpoint\n");
+	if (ret < 0) {
+		dev_err(dev, "failed to parse sensor endpoint: %d\n", ret);
+		goto err_notifier;
+	}
 
 	notifier->ops = &seninf_async_ops;
 	ret = v4l2_async_nf_register(notifier);
@@ -1337,8 +1380,11 @@ static void seninf_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct seninf_ctx *ctx = dev_get_drvdata(dev);
 
+	mutex_lock(&ctx->mutex);
+	ctx->removing = true;
 	if (ctx->streaming)
-		seninf_s_stream(&ctx->subdev, 0);
+		__seninf_s_stream(ctx, 0);
+	mutex_unlock(&ctx->mutex);
 
 	mutex_lock(&ctx->core->mutex);
 	list_del_init(&ctx->list);

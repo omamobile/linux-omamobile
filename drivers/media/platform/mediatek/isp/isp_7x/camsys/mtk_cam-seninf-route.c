@@ -298,6 +298,16 @@ static int _mtk_cam_seninf_set_camtg(struct v4l2_subdev *sd,
 
 int mtk_cam_seninf_set_camtg(struct v4l2_subdev *sd, int pad_id, int camtg)
 {
-	return _mtk_cam_seninf_set_camtg(sd, pad_id, camtg, true);
+	struct seninf_ctx *ctx = container_of(sd, struct seninf_ctx, subdev);
+	int ret;
+
+	mutex_lock(&ctx->mutex);
+	if (ctx->removing)
+		ret = -ENODEV;
+	else
+		ret = _mtk_cam_seninf_set_camtg(sd, pad_id, camtg, true);
+	mutex_unlock(&ctx->mutex);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_cam_seninf_set_camtg);

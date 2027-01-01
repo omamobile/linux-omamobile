@@ -167,8 +167,8 @@ static int mtk_apu_power_locked(struct mtk_apu_dev *apu, bool on)
 	if (on == READ_ONCE(apu->powered))
 		return 0;
 
-	mutex_lock(&apu->send_lock);
 	if (on) {
+		mutex_lock(&apu->send_lock);
 		ret = pm_runtime_get_sync(apu->power_dev);
 		if (ret < 0) {
 			pm_runtime_put_noidle(apu->power_dev);
@@ -239,6 +239,12 @@ static int mtk_apu_power_locked(struct mtk_apu_dev *apu, bool on)
 	}
 
 	/*
+	 * Drain power-pinned DMA/command operations before tearing down.
+	 * state_lock blocks new pins while existing ones release their refs.
+	 */
+	wait_event(apu->power_wq, atomic_read(&apu->power_refs) == 0);
+
+	/*
 	 * Normal MP power-off does not use ATF STOP_MP: op12 only writes
 	 * runstall when the APU WDT register equals 1 (WDT timeout path),
 	 * and its one-shot guard cannot be re-armed.  Let firmware
@@ -248,6 +254,7 @@ static int mtk_apu_power_locked(struct mtk_apu_dev *apu, bool on)
 	 * Serialize with IPI senders under send_lock, then drop it before
 	 * synchronize_irq() because a mailbox handler may itself send an IPI.
 	 */
+	mutex_lock(&apu->send_lock);
 	WRITE_ONCE(apu->booted, false);
 	WRITE_ONCE(apu->powered, false);
 	mutex_unlock(&apu->send_lock);
@@ -294,9 +301,46 @@ int mtk_apu_power_off(struct mtk_apu_dev *apu)
 	return ret;
 }
 
-bool mtk_apu_is_powered(struct mtk_apu_dev *apu)
+/*
+ * Pin the powered state across an operation that must not race with
+ * APU_IOC_POWER off/deep-idle power-off (DMA allocation through the APU
+ * IOMMU, firmware handshake, command submission, etc).  The pin is a
+ * short-lived reference counted under state_lock; power-off drains it.
+ */
+int mtk_apu_power_get(struct mtk_apu_dev *apu)
 {
-	return READ_ONCE(apu->powered);
+	int ret = 0;
+
+	mutex_lock(&apu->state_lock);
+	if (!READ_ONCE(apu->powered) || READ_ONCE(apu->removed))
+		ret = -ESHUTDOWN;
+	else
+		atomic_inc(&apu->power_refs);
+	mutex_unlock(&apu->state_lock);
+	return ret;
+}
+
+void mtk_apu_power_put(struct mtk_apu_dev *apu)
+{
+	if (atomic_dec_and_test(&apu->power_refs))
+		wake_up(&apu->power_wq);
+}
+
+static void mtk_apu_free(struct kref *ref)
+{
+	struct mtk_apu_dev *apu = container_of(ref, struct mtk_apu_dev, refs);
+
+	kfree(apu);
+}
+
+void mtk_apu_get(struct mtk_apu_dev *apu)
+{
+	kref_get(&apu->refs);
+}
+
+void mtk_apu_put(struct mtk_apu_dev *apu)
+{
+	kref_put(&apu->refs, mtk_apu_free);
 }
 
 static void mtk_apu_config_fill(struct mtk_apu_dev *apu)
@@ -376,8 +420,8 @@ static int mtk_apu_wait_fw_ready(struct mtk_apu_dev *apu, u32 timeout_ms)
 	mutex_unlock(&apu->fw_ver_lock);
 
 	ret = wait_event_interruptible_timeout(apu->run_wq,
-					       READ_ONCE(apu->run_signaled),
-					       msecs_to_jiffies(timeout_ms));
+						READ_ONCE(apu->run_signaled),
+						msecs_to_jiffies(timeout_ms));
 	if (ret == 0) {
 		dev_err(apu->dev, "APU RV33 boot timeout (%u ms)\n",
 			timeout_ms);
@@ -567,18 +611,26 @@ static irqreturn_t mtk_apu_wdt_thread(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Threaded oneshot handler: the diagnostic SMC calls sleep, so this must
+ * never run in hard-IRQ context.  The line is only masked after a real
+ * exception while powered so an unpowered delivery cannot wedge it.
+ */
 static irqreturn_t mtk_apu_ce_exp_handler(int irq, void *data)
 {
 	struct mtk_apu_dev *apu = data;
 	int ret;
 
-	disable_irq_nosync(irq);
-	dev_warn(apu->dev, "APU CE exception IRQ %d; dumping CE state\n", irq);
 	mutex_lock(&apu->state_lock);
 	if (!READ_ONCE(apu->powered)) {
 		mutex_unlock(&apu->state_lock);
+		dev_warn_ratelimited(apu->dev,
+				     "APU CE exception IRQ %d while powered off; ignored\n",
+				     irq);
 		return IRQ_HANDLED;
 	}
+	disable_irq_nosync(irq);
+	dev_warn(apu->dev, "APU CE exception IRQ %d; dumping CE state\n", irq);
 	ret = mtk_apu_rv_smc(apu,
 			     MTK_APUSYS_KERNEL_OP_APUSYS_CE_DEBUG_REGDUMP,
 			     0, true);
@@ -608,7 +660,7 @@ static void mtk_apu_deep_idle_handler(void *data, unsigned int len, void *priv)
 static void mtk_apu_deep_idle_work(struct work_struct *work)
 {
 	struct mtk_apu_dev *apu = container_of(work, struct mtk_apu_dev,
-					       deep_idle_work);
+						deep_idle_work);
 	struct apu_dpidle_msg msg;
 	int ret;
 
@@ -635,7 +687,7 @@ static void mtk_apu_timesync_handler(void *data, unsigned int len, void *priv)
 static void mtk_apu_timesync_work(struct work_struct *work)
 {
 	struct mtk_apu_dev *apu = container_of(work, struct mtk_apu_dev,
-					       timesync_work);
+						timesync_work);
 	u64 stamp = sched_clock();
 	int ret;
 
@@ -675,15 +727,11 @@ static void mtk_apu_fill_uapi_info(struct mtk_apu_dev *apu,
 	info->reserved[3] = apu->mdw.dev_mask;
 }
 
-static long mtk_apu_ioctl(struct file *file, unsigned int cmd,
-			  unsigned long arg)
+static long mtk_apu_ioctl_locked(struct mtk_apu_dev *apu, unsigned int cmd,
+				 unsigned long arg)
 {
-	struct mtk_apu_dev *apu = file->private_data;
 	void __user *uarg = (void __user *)arg;
 	int ret;
-
-	if (!apu)
-		return -ENODEV;
 
 	if (_IOC_TYPE(cmd) == APUSYS_MAGICNO)
 		return mtk_apu_mdw_ioctl(apu, cmd, arg);
@@ -828,12 +876,47 @@ static long mtk_apu_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+static long mtk_apu_ioctl(struct file *file, unsigned int cmd,
+			  unsigned long arg)
+{
+	struct mtk_apu_dev *apu = file->private_data;
+	long ret;
+
+	if (!apu)
+		return -ENODEV;
+	down_read(&apu->op_lock);
+	if (READ_ONCE(apu->removed))
+		ret = -ENODEV;
+	else
+		ret = mtk_apu_ioctl_locked(apu, cmd, arg);
+	up_read(&apu->op_lock);
+	return ret;
+}
+
 static int mtk_apu_open(struct inode *inode, struct file *file)
 {
 	struct miscdevice *misc = file->private_data;
 	struct mtk_apu_dev *apu = container_of(misc, struct mtk_apu_dev, misc);
 
+	/*
+	 * misc_open() holds misc_mtx, which misc_deregister() takes before the
+	 * remove path drops the probe reference, so the object is alive here.
+	 */
+	mtk_apu_get(apu);
+	if (READ_ONCE(apu->removed)) {
+		mtk_apu_put(apu);
+		return -ENODEV;
+	}
 	file->private_data = apu;
+	return 0;
+}
+
+static int mtk_apu_release(struct inode *inode, struct file *file)
+{
+	struct mtk_apu_dev *apu = file->private_data;
+
+	if (apu)
+		mtk_apu_put(apu);
 	return 0;
 }
 
@@ -858,16 +941,14 @@ static const struct vm_operations_struct mtk_apu_vm_ops = {
 	.close = mtk_apu_vma_close,
 };
 
-static int mtk_apu_mmap(struct file *file, struct vm_area_struct *vma)
+static int mtk_apu_mmap_locked(struct mtk_apu_dev *apu,
+			       struct vm_area_struct *vma)
 {
-	struct mtk_apu_dev *apu = file->private_data;
 	struct mtk_apu_mem_alloc *alloc;
 	size_t len = vma->vm_end - vma->vm_start;
 	u32 handle;
 	int ret;
 
-	if (!apu)
-		return -ENODEV;
 	if (vma->vm_pgoff > U32_MAX)
 		return -EINVAL;
 	handle = (u32)vma->vm_pgoff;
@@ -894,9 +975,26 @@ static int mtk_apu_mmap(struct file *file, struct vm_area_struct *vma)
 	return 0;
 }
 
+static int mtk_apu_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct mtk_apu_dev *apu = file->private_data;
+	int ret;
+
+	if (!apu)
+		return -ENODEV;
+	down_read(&apu->op_lock);
+	if (READ_ONCE(apu->removed))
+		ret = -ENODEV;
+	else
+		ret = mtk_apu_mmap_locked(apu, vma);
+	up_read(&apu->op_lock);
+	return ret;
+}
+
 static const struct file_operations mtk_apu_fops = {
 	.owner = THIS_MODULE,
 	.open = mtk_apu_open,
+	.release = mtk_apu_release,
 	.unlocked_ioctl = mtk_apu_ioctl,
 	.mmap = mtk_apu_mmap,
 	.llseek = noop_llseek,
@@ -1107,6 +1205,18 @@ static void mtk_apu_debugfs_init(struct mtk_apu_dev *apu)
 			    &mtk_apu_dbg_simple_fops);
 }
 
+static void mtk_apu_free_irqs(struct mtk_apu_dev *apu)
+{
+	if (apu->ce_irq_requested) {
+		devm_free_irq(apu->dev, apu->ce_exp_irq, apu);
+		apu->ce_irq_requested = false;
+	}
+	if (apu->wdt_irq_requested) {
+		devm_free_irq(apu->dev, apu->wdt_irq, apu);
+		apu->wdt_irq_requested = false;
+	}
+}
+
 static int mtk_apu_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1115,10 +1225,14 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	struct mtk_apu_dev *apu;
 	int ret;
 
-	apu = devm_kzalloc(dev, sizeof(*apu), GFP_KERNEL);
+	apu = kzalloc_obj(*apu);
 	if (!apu)
 		return -ENOMEM;
 
+	kref_init(&apu->refs);
+	init_rwsem(&apu->op_lock);
+	init_waitqueue_head(&apu->power_wq);
+	atomic_set(&apu->power_refs, 0);
 	apu->dev = dev;
 	apu->pdev = pdev;
 	platform_set_drvdata(pdev, apu);
@@ -1133,50 +1247,72 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	INIT_WORK(&apu->timesync_work, mtk_apu_timesync_work);
 
 	apu->apu_mbox = devm_platform_ioremap_resource_byname(pdev, "apu_mbox");
-	if (IS_ERR(apu->apu_mbox))
-		return PTR_ERR(apu->apu_mbox);
+	if (IS_ERR(apu->apu_mbox)) {
+		ret = PTR_ERR(apu->apu_mbox);
+		goto err_free_apu;
+	}
 	apu->md32_sysctrl = devm_platform_ioremap_resource_byname(pdev,
 								  "md32_sysctrl");
-	if (IS_ERR(apu->md32_sysctrl))
-		return PTR_ERR(apu->md32_sysctrl);
+	if (IS_ERR(apu->md32_sysctrl)) {
+		ret = PTR_ERR(apu->md32_sysctrl);
+		goto err_free_apu;
+	}
 	apu->apu_wdt = devm_platform_ioremap_resource_byname(pdev, "apu_wdt");
-	if (IS_ERR(apu->apu_wdt))
-		return PTR_ERR(apu->apu_wdt);
+	if (IS_ERR(apu->apu_wdt)) {
+		ret = PTR_ERR(apu->apu_wdt);
+		goto err_free_apu;
+	}
 	apu->apu_sctrl_reviser =
 		devm_platform_ioremap_resource_byname(pdev, "apu_sctrl_reviser");
-	if (IS_ERR(apu->apu_sctrl_reviser))
-		return PTR_ERR(apu->apu_sctrl_reviser);
+	if (IS_ERR(apu->apu_sctrl_reviser)) {
+		ret = PTR_ERR(apu->apu_sctrl_reviser);
+		goto err_free_apu;
+	}
 	apu->md32_cache_dump =
 		devm_platform_ioremap_resource_byname(pdev, "md32_cache_dump");
-	if (IS_ERR(apu->md32_cache_dump))
-		return PTR_ERR(apu->md32_cache_dump);
+	if (IS_ERR(apu->md32_cache_dump)) {
+		ret = PTR_ERR(apu->md32_cache_dump);
+		goto err_free_apu;
+	}
 	apu->apu_ao_ctl = devm_platform_ioremap_resource_byname(pdev, "apu_ao_ctl");
-	if (IS_ERR(apu->apu_ao_ctl))
-		return PTR_ERR(apu->apu_ao_ctl);
+	if (IS_ERR(apu->apu_ao_ctl)) {
+		ret = PTR_ERR(apu->apu_ao_ctl);
+		goto err_free_apu;
+	}
 	apu->md32_tcm = devm_platform_ioremap_resource_byname(pdev, "md32_tcm");
-	if (IS_ERR(apu->md32_tcm))
-		return PTR_ERR(apu->md32_tcm);
+	if (IS_ERR(apu->md32_tcm)) {
+		ret = PTR_ERR(apu->md32_tcm);
+		goto err_free_apu;
+	}
 	apu->md32_debug_apb =
 		devm_platform_ioremap_resource_byname(pdev, "md32_debug_apb");
-	if (IS_ERR(apu->md32_debug_apb))
-		return PTR_ERR(apu->md32_debug_apb);
+	if (IS_ERR(apu->md32_debug_apb)) {
+		ret = PTR_ERR(apu->md32_debug_apb);
+		goto err_free_apu;
+	}
 
 	apu->wdt_irq = platform_get_irq_byname(pdev, "apu_wdt");
 	apu->mbox0_irq = platform_get_irq_byname(pdev, "mbox0_irq");
 	apu->mbox1_irq = platform_get_irq_byname(pdev, "mbox1_irq");
 	apu->ce_exp_irq = platform_get_irq_byname(pdev, "ce_exp_irq");
-	if (apu->mbox0_irq < 0)
-		return dev_err_probe(dev, apu->mbox0_irq,
-				     "missing mbox0_irq\n");
+	if (apu->mbox0_irq < 0) {
+		ret = dev_err_probe(dev, apu->mbox0_irq,
+				    "missing mbox0_irq\n");
+		goto err_free_apu;
+	}
 
 	np = of_parse_phandle(dev->of_node, "mediatek,apusys-power", 0);
-	if (!np)
-		return dev_err_probe(dev, -EINVAL,
-				     "missing mediatek,apusys-power\n");
+	if (!np) {
+		ret = dev_err_probe(dev, -EINVAL,
+				    "missing mediatek,apusys-power\n");
+		goto err_free_apu;
+	}
 	ppdev = of_find_device_by_node(np);
 	of_node_put(np);
-	if (!ppdev)
-		return -EPROBE_DEFER;
+	if (!ppdev) {
+		ret = -EPROBE_DEFER;
+		goto err_free_apu;
+	}
 	apu->power_dev = &ppdev->dev;
 
 	np = of_parse_phandle(dev->of_node, "apu-iommu0", 0);
@@ -1184,8 +1320,8 @@ static int mtk_apu_probe(struct platform_device *pdev)
 		ppdev = of_find_device_by_node(np);
 		of_node_put(np);
 		if (!ppdev) {
-			put_device(apu->power_dev);
-			return -EPROBE_DEFER;
+			ret = -EPROBE_DEFER;
+			goto err_put_devs;
 		}
 		apu->iommu_dev = &ppdev->dev;
 	}
@@ -1224,15 +1360,20 @@ static int mtk_apu_probe(struct platform_device *pdev)
 		if (ret)
 			dev_warn(dev, "failed to request WDT IRQ %d: %d\n",
 				 apu->wdt_irq, ret);
+		else
+			apu->wdt_irq_requested = true;
 	}
 	if (apu->ce_exp_irq > 0) {
-		ret = devm_request_irq(dev, apu->ce_exp_irq,
-				       mtk_apu_ce_exp_handler,
-				       irq_get_trigger_type(apu->ce_exp_irq),
-				       "apusys_ce_excep", apu);
+		ret = devm_request_threaded_irq(dev, apu->ce_exp_irq, NULL,
+						mtk_apu_ce_exp_handler,
+						IRQF_ONESHOT |
+						irq_get_trigger_type(apu->ce_exp_irq),
+						"apusys_ce_excep", apu);
 		if (ret)
 			dev_warn(dev, "failed to request CE IRQ %d: %d\n",
 				 apu->ce_exp_irq, ret);
+		else
+			apu->ce_irq_requested = true;
 	}
 
 	mtk_apu_ipi_register(apu, APU_IPI_DEEP_IDLE,
@@ -1267,6 +1408,7 @@ static int mtk_apu_probe(struct platform_device *pdev)
 	return 0;
 
 err_ipi:
+	mtk_apu_free_irqs(apu);
 	mtk_apu_ipi_remove(apu);
 err_mdw:
 	mtk_apu_mdw_remove(apu);
@@ -1275,6 +1417,8 @@ err_put_devs:
 		put_device(apu->iommu_dev);
 	if (apu->power_dev)
 		put_device(apu->power_dev);
+err_free_apu:
+	mtk_apu_put(apu);
 	return ret;
 }
 
@@ -1282,15 +1426,18 @@ static void mtk_apu_remove(struct platform_device *pdev)
 {
 	struct mtk_apu_dev *apu = platform_get_drvdata(pdev);
 
+	down_write(&apu->op_lock);
+	WRITE_ONCE(apu->removed, true);
+	debugfs_remove_recursive(apu->dbg_root);
 	mtk_apu_ipi_unregister(apu, APU_IPI_DEEP_IDLE);
 	mtk_apu_ipi_unregister(apu, APU_IPI_TIMESYNC);
 	cancel_work_sync(&apu->deep_idle_work);
 	cancel_work_sync(&apu->timesync_work);
 	if (apu->powered)
 		mtk_apu_power_off(apu);
+	mtk_apu_free_irqs(apu);
 	mtk_apu_mem_free_all(apu);
 	mtk_apu_fw_release(apu);
-	debugfs_remove_recursive(apu->dbg_root);
 	misc_deregister(&apu->misc);
 	mtk_apu_mdw_remove(apu);
 	mtk_apu_ipi_remove(apu);
@@ -1304,6 +1451,8 @@ static void mtk_apu_remove(struct platform_device *pdev)
 	if (apu->conf_buf)
 		dma_free_coherent(apu->dev, APU_CONFIG_SIZE, apu->conf_buf,
 				  apu->conf_da);
+	up_write(&apu->op_lock);
+	mtk_apu_put(apu);
 }
 
 static const struct of_device_id mtk_apu_of_match[] = {

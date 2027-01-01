@@ -17,11 +17,13 @@
 #include <linux/atomic.h>
 #include <linux/completion.h>
 #include <linux/device.h>
+#include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/rpmsg.h>
+#include <linux/rwsem.h>
 #include <linux/spinlock.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -329,6 +331,11 @@ struct mtk_apu_dev {
 	struct miscdevice misc;
 	struct dentry *dbg_root;
 
+	/* file/debugfs lifetime and teardown serialization */
+	struct kref refs;
+	struct rw_semaphore op_lock;
+	bool removed;
+
 	/* Register windows; mapped at probe, never read while unpowered. */
 	void __iomem *apu_mbox;
 	void __iomem *md32_sysctrl;
@@ -361,8 +368,16 @@ struct mtk_apu_dev {
 	struct list_head mem_allocs;
 	u32 next_handle;
 	bool mbox_irq_requested;
+	bool wdt_irq_requested;
+	bool ce_irq_requested;
 
 	bool powered;
+	/*
+	 * Temporary power pins taken by DMA/command paths while they touch
+	 * hardware or map through the APU IOMMU; power-off waits for zero.
+	 */
+	atomic_t power_refs;
+	wait_queue_head_t power_wq;
 	bool booted;
 	/* ATF op9/10/11/30/12 one-shot guards are consumed by the first MP boot. */
 	bool smc_boot_attempted;
@@ -441,13 +456,16 @@ int mtk_apu_ipi_alloc_buf(struct mtk_apu_dev *apu);
 int mtk_apu_ipi_init(struct mtk_apu_dev *apu);
 void mtk_apu_ipi_remove(struct mtk_apu_dev *apu);
 
-/* Power helpers (mtk-apu-rv.c). */
+/* Power/lifetime helpers (mtk-apu-rv.c). */
 int mtk_apu_power_on(struct mtk_apu_dev *apu);
 int mtk_apu_power_off(struct mtk_apu_dev *apu);
 int mtk_apu_boot(struct mtk_apu_dev *apu);
 int mtk_apu_reset(struct mtk_apu_dev *apu);
 int mtk_apu_stop(struct mtk_apu_dev *apu);
-bool mtk_apu_is_powered(struct mtk_apu_dev *apu);
+int mtk_apu_power_get(struct mtk_apu_dev *apu);
+void mtk_apu_power_put(struct mtk_apu_dev *apu);
+void mtk_apu_get(struct mtk_apu_dev *apu);
+void mtk_apu_put(struct mtk_apu_dev *apu);
 int mtk_apu_rv_init(void);
 void mtk_apu_rv_exit(void);
 int mtk_mdla_init(void);

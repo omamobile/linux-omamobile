@@ -6,10 +6,10 @@
  * the cover framebuffer the bootloader is already scanning, UFS, the
  * GPU, the volume keys, the hinge hall sensor, the cover touch rails,
  * and the cover touch controller. The controller stays disabled until
- * a bring-up overlay enables it. This file does not describe either
- * panel or the inner touch controller. The inner splash is reserved
- * and described as a second simple framebuffer. It does not drive
- * the panel.
+ * a bring-up overlay enables it. The inner splash is reserved and
+ * described as a second simple framebuffer, and the inner panel's
+ * pipeline is described but disabled. The cover panel and the inner
+ * touch controller are not described.
  */
 
 /dts-v1/;
@@ -105,6 +105,21 @@
 			reg = <0x0 0xfc000000 (1080 * 2092 * 4)>;
 			no-map;
 		};
+
+		/*
+		 * Scanout buffers for gs-decon on the inner panel: DPP0 takes
+		 * 32-bit addresses and the DPU SysMMU is bypassed. Room for
+		 * five 1840x2208 XRGB8888 buffers. Reusable, so the pages serve
+		 * movable allocations while unused.
+		 */
+		display_pool: display-pool {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0x5c00000>;
+			/* read with the root's #address-cells (2), not #size-cells */
+			alignment = <0x0 0x200000>;
+			alloc-ranges = <0x0 0x80000000 0x80000000>;
+		};
 	};
 
 	/*
@@ -178,6 +193,32 @@
 
 &ufs_0_phy {
 	status = "okay";
+};
+
+/*
+ * The inner panel: DECON0 -> DSIM0 -> ANA6707, which the bootloader
+ * leaves running in command mode with DSC. gs-decon takes it over from
+ * simpledrm; the cover stays on simpledrm. Disabled until proven on
+ * the phone.
+ */
+&dsi0 {
+	panel@0 {
+		compatible = "samsung,ana6707-f10";
+		reg = <0>;
+		/* high = running; the bootloader leaves it high */
+		reset-gpios = <&gpa7 1 GPIO_ACTIVE_LOW>;
+		/*
+		 * vci (S2MPG13 LDO28S), vddi (LDO4S) and vddr are left as the
+		 * bootloader set them: the panel is never power-cycled.
+		 */
+		width-mm = <123>;
+		height-mm = <148>;
+	};
+};
+
+&decon0 {
+	memory-region = <&display_pool>, <&inner_splash_mem>;
+	memory-region-names = "pool", "boot-framebuffer";
 };
 
 &gpu {

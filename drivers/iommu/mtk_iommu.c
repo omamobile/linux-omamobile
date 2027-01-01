@@ -312,6 +312,12 @@ struct mtk_iommu_data {
 	struct regmap			*pericfg;
 	struct mutex			mutex; /* Protect m4u_group/m4u_dom above */
 
+	/* APU hyp-mmu mirror updates deferred while the IOMMU is suspended */
+	spinlock_t			apu_sync_lock;
+	bool				apu_sync_pending;
+	unsigned long			apu_sync_start;
+	unsigned long			apu_sync_end;
+
 	/*
 	 * In the sharing pgtable case, list data->list to the global list like m4ulist.
 	 * In the non-sharing pgtable case, list data->list to the itself hw_list_head.
@@ -801,6 +807,10 @@ static void mtk_iommu_domain_free(struct iommu_domain *domain)
 
 static void mtk_iommu_hyp_sync(struct mtk_iommu_data *data,
 			       unsigned long start, unsigned long end);
+static void mtk_iommu_apu_sync_defer(struct mtk_iommu_data *data,
+				     unsigned long start, unsigned long end);
+static bool mtk_iommu_apu_sync_take(struct mtk_iommu_data *data,
+				    unsigned long *start, unsigned long *end);
 
 /*
  * The firmware switches the masters behind such an M4U between bypass and
@@ -964,6 +974,7 @@ static void mtk_iommu_flush_iotlb_all(struct iommu_domain *domain)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
 	struct mtk_iommu_data *data;
+	unsigned long start, end;
 
 	if (!dom->bank)
 		return;
@@ -977,6 +988,8 @@ static void mtk_iommu_flush_iotlb_all(struct iommu_domain *domain)
 		if (!READ_ONCE(dom->bank->m4u_dom) ||
 		    pm_runtime_get_if_in_use(data->dev) <= 0)
 			return;
+		if (mtk_iommu_apu_sync_take(data, &start, &end))
+			mtk_iommu_hyp_sync(data, start, end);
 		mtk_iommu_tlb_flush_all(data);
 		pm_runtime_put(data->dev);
 		return;
@@ -1007,6 +1020,92 @@ static void mtk_iommu_hyp_sync(struct mtk_iommu_data *data,
 			res.a0, s, e);
 }
 
+static void mtk_iommu_apu_sync_defer(struct mtk_iommu_data *data,
+				     unsigned long start, unsigned long end)
+{
+	unsigned long flags;
+
+	if (!data->hyp_mmu || end < start)
+		return;
+
+	spin_lock_irqsave(&data->apu_sync_lock, flags);
+	if (!data->apu_sync_pending) {
+		data->apu_sync_start = start;
+		data->apu_sync_end = end;
+		data->apu_sync_pending = true;
+	} else {
+		data->apu_sync_start = min(data->apu_sync_start, start);
+		data->apu_sync_end = max(data->apu_sync_end, end);
+	}
+	spin_unlock_irqrestore(&data->apu_sync_lock, flags);
+}
+
+static bool mtk_iommu_apu_sync_take(struct mtk_iommu_data *data,
+				    unsigned long *start, unsigned long *end)
+{
+	unsigned long flags;
+	bool pending;
+
+	if (!data->hyp_mmu)
+		return false;
+
+	spin_lock_irqsave(&data->apu_sync_lock, flags);
+	pending = data->apu_sync_pending;
+	if (pending) {
+		*start = data->apu_sync_start;
+		*end = data->apu_sync_end;
+		data->apu_sync_pending = false;
+	}
+	spin_unlock_irqrestore(&data->apu_sync_lock, flags);
+	return pending;
+}
+
+/*
+ * Replay any deferred mirror updates together with the current range while
+ * the APU IOMMU is runtime-active, then flush the merged TLB range.
+ */
+static void mtk_iommu_apu_sync_active(struct mtk_iommu_bank_data *bank,
+				      unsigned long start, unsigned long end)
+{
+	struct mtk_iommu_data *data = bank->parent_data;
+	unsigned long pstart, pend;
+
+	if (end >= start) {
+		if (mtk_iommu_apu_sync_take(data, &pstart, &pend)) {
+			start = min(start, pstart);
+			end = max(end, pend);
+		}
+	} else {
+		if (!mtk_iommu_apu_sync_take(data, &pstart, &pend))
+			return;
+		start = pstart;
+		end = pend;
+	}
+	mtk_iommu_hyp_sync(data, start, end);
+	mtk_iommu_tlb_flush_range_sync(start, end - start + 1, bank);
+}
+
+/*
+ * Record an update that ran while the APU IOMMU was suspended.  If resume
+ * completed right after the caller observed it suspended, replay now so the
+ * mirror cannot stay stale until the next power cycle.
+ */
+static void mtk_iommu_apu_sync_suspended(struct mtk_iommu_bank_data *bank,
+					 unsigned long start, unsigned long end)
+{
+	struct mtk_iommu_data *data = bank->parent_data;
+	unsigned long pstart, pend;
+
+	mtk_iommu_apu_sync_defer(data, start, end);
+	if (!data->hyp_mmu || !READ_ONCE(bank->m4u_dom))
+		return;
+	if (pm_runtime_get_if_in_use(data->dev) <= 0)
+		return;
+	if (mtk_iommu_apu_sync_take(data, &pstart, &pend))
+		mtk_iommu_apu_sync_active(bank, pstart, pend);
+	pm_runtime_put(data->dev);
+}
+
 static void mtk_iommu_iotlb_sync(struct iommu_domain *domain,
 				 struct iommu_iotlb_gather *gather)
 {
@@ -1016,12 +1115,14 @@ static void mtk_iommu_iotlb_sync(struct iommu_domain *domain,
 
 	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
 		if (!READ_ONCE(dom->bank->m4u_dom) ||
-		    pm_runtime_get_if_in_use(data->dev) <= 0)
+		    pm_runtime_get_if_in_use(data->dev) <= 0) {
+			if (gather->end >= gather->start)
+				mtk_iommu_apu_sync_suspended(dom->bank,
+							     gather->start,
+							     gather->end);
 			return;
-		if (gather->end >= gather->start)
-			mtk_iommu_hyp_sync(data, gather->start, gather->end);
-		mtk_iommu_tlb_flush_range_sync(gather->start, length,
-					       dom->bank);
+		}
+		mtk_iommu_apu_sync_active(dom->bank, gather->start, gather->end);
 		pm_runtime_put(data->dev);
 		return;
 	}
@@ -1040,13 +1141,18 @@ static int mtk_iommu_sync_map(struct iommu_domain *domain, unsigned long iova,
 	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
 		/*
 		 * Never touch APU IOMMU registers or send hypervisor syncs
-		 * while the APU rail is off; runtime resume flushes the TLB.
+		 * while the APU rail is off; deferred updates are replayed on
+		 * runtime resume and runtime resume flushes the TLB.
 		 */
-		if (!READ_ONCE(dom->bank->m4u_dom) ||
-		    pm_runtime_get_if_in_use(data->dev) <= 0)
+		if (!size)
 			return 0;
-		mtk_iommu_hyp_sync(data, iova, iova + size - 1);
-		mtk_iommu_tlb_flush_range_sync(iova, size, dom->bank);
+		if (!READ_ONCE(dom->bank->m4u_dom) ||
+		    pm_runtime_get_if_in_use(data->dev) <= 0) {
+			mtk_iommu_apu_sync_suspended(dom->bank, iova,
+						     iova + size - 1);
+			return 0;
+		}
+		mtk_iommu_apu_sync_active(dom->bank, iova, iova + size - 1);
 		pm_runtime_put(data->dev);
 		return 0;
 	}
@@ -1650,6 +1756,7 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, data);
 	mutex_init(&data->mutex);
+	spin_lock_init(&data->apu_sync_lock);
 
 	if (MTK_IOMMU_HAS_FLAG(data->plat_data, SHARE_PGTABLE)) {
 		list_add_tail(&data->list, data->plat_data->hw_list);
@@ -1763,6 +1870,7 @@ static int __maybe_unused mtk_iommu_runtime_resume(struct device *dev)
 
 	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
 		struct mtk_iommu_bank_data *bank = &data->bank[0];
+		unsigned long start, end;
 
 		if (!bank->m4u_dom && bank->deferred_dom) {
 			ret = mtk_iommu_hw_init(data, 0);
@@ -1781,8 +1889,15 @@ static int __maybe_unused mtk_iommu_runtime_resume(struct device *dev)
 			dev_warn_once(data->dev,
 				      "APU IOMMU resumed before consumer attach; deferred init pending\n");
 		}
-		if (bank->m4u_dom)
+		if (bank->m4u_dom) {
+			/*
+			 * Replay map/unmap GZ mirror updates that happened
+			 * while the IOMMU was suspended before invalidating.
+			 */
+			if (mtk_iommu_apu_sync_take(data, &start, &end))
+				mtk_iommu_hyp_sync(data, start, end);
 			mtk_iommu_tlb_flush_all(data);
+		}
 		return 0;
 	}
 

@@ -5,11 +5,9 @@
  * Same GS201 silicon as the Pixel 7 Pro. This board file brings up USB,
  * the cover framebuffer the bootloader is already scanning, UFS, the
  * GPU, the volume keys, the hinge hall sensor, and both touch
- * controllers with their rails. The inner one is enabled; the cover
- * one stays disabled until a bring-up overlay enables it. The inner
- * panel is reserved and described as a second simple framebuffer, which
- * gs-decon takes over with brightness and screen off. The cover panel
- * is not described.
+ * controllers with their rails. The inner panel is reserved and
+ * described as a second simple framebuffer, which gs-decon takes over
+ * with brightness and screen off. The cover panel is not described.
  */
 
 /dts-v1/;
@@ -328,6 +326,8 @@
 };
 
 &pinctrl_peric0 {
+	status = "okay";
+
 	cover_ts_spi_cs: cover-ts-spi-cs-pins {
 		samsung,pins = "gpp12-3";
 		samsung,pin-function = <GS101_PIN_FUNC_OUTPUT>;
@@ -350,19 +350,20 @@
 };
 
 /*
- * Cover touch: ST SALIXP (chip id 0x36 0x40) on USI6 SPI. USI6, SPI6 and
- * PERIC0 stay disabled in the SoC file. The touchscreen node stays
- * disabled here. A bring-up overlay enables that path, and the driver
- * switches LDO25M and LDO26M. There is no regulator-always-on.
+ * Cover touch: ST SALIXP (chip id 0x36 0x40) on USI6 SPI, with PERIC0's
+ * pins. The driver switches LDO25M and LDO26M. There is no
+ * regulator-always-on.
  */
 &usi6 {
 	samsung,mode = <USI_MODE_SPI>;
+	status = "okay";
 };
 
 &spi_6 {
 	pinctrl-0 = <&spi6_bus &cover_ts_spi_cs>;
 	cs-gpios = <&gpp12 3 GPIO_ACTIVE_LOW>;
 	num-cs = <1>;
+	status = "okay";
 
 	cover_touch: touchscreen@0 {
 		compatible = "st,salixp";
@@ -379,7 +380,6 @@
 		touchscreen-size-y = <2092>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cover_ts_irq &cover_ts_reset>;
-		status = "disabled";
 
 		controller-data {
 			samsung,spi-feedback-delay = <1>;

@@ -6,10 +6,10 @@
  * the cover framebuffer the bootloader is already scanning, UFS, the
  * GPU, the volume keys, the hinge hall sensor, the cover touch rails,
  * and the cover touch controller. The controller stays disabled until
- * a bring-up overlay enables it. The inner splash is reserved and
- * described as a second simple framebuffer, and the inner panel's
- * pipeline is described but disabled. The cover panel and the inner
- * touch controller are not described.
+ * a bring-up overlay enables it. The inner panel is reserved and
+ * described as a second simple framebuffer, which gs-decon takes over
+ * with brightness and screen off. The cover panel and the inner touch
+ * controller are not described.
  */
 
 /dts-v1/;
@@ -94,7 +94,7 @@
 
 		/*
 		 * Inner splash. DECON0 scans 1840x2208 from here. Reserved so the
-		 * kernel does not allocate it. The inner display node stays disabled.
+		 * kernel does not allocate it. gs-decon's boot framebuffer.
 		 */
 		inner_splash_mem: splash@fac00000 {
 			reg = <0x0 0xfac00000 (1840 * 2208 * 4)>;
@@ -198,10 +198,11 @@
 /*
  * The inner panel: DECON0 -> DSIM0 -> ANA6707, which the bootloader
  * leaves running in command mode with DSC. gs-decon takes it over from
- * simpledrm; the cover stays on simpledrm. Disabled until proven on
- * the phone.
+ * simpledrm; the cover stays on simpledrm.
  */
 &dsi0 {
+	status = "okay";
+
 	panel@0 {
 		compatible = "samsung,ana6707-f10";
 		reg = <0>;
@@ -219,6 +220,15 @@
 &decon0 {
 	memory-region = <&display_pool>, <&inner_splash_mem>;
 	memory-region-names = "pool", "boot-framebuffer";
+	status = "okay";
+};
+
+&cmu_dpu {
+	status = "okay";
+};
+
+&cmu_disp {
+	status = "okay";
 };
 
 &gpu {

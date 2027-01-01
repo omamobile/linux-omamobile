@@ -32,6 +32,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/log2.h>
 #include <linux/mm.h>
@@ -321,7 +322,6 @@ struct mdw_sync_msg {
 struct mtk_apu_mdw_mem {
 	struct list_head node;
 	struct mtk_apu_dev *apu;
-	struct dma_buf *dbuf;
 	void *vaddr;
 	dma_addr_t dma_addr;
 	size_t size;		/* user-requested logical size */
@@ -331,6 +331,10 @@ struct mtk_apu_mdw_mem {
 	u64 flags;
 	u64 device_va;
 	bool mapped;
+	/* lifetime shared by list ownership, dma-buf and attachments */
+	struct kref ref;
+	struct device *dev;
+	bool removed;
 };
 
 struct mdw_cb_ref {
@@ -420,15 +424,44 @@ static int mdw_status_to_errno(s32 status)
 
 /* ===== dma-buf backed coherent memory ===== */
 
+static void mdw_mem_free(struct kref *ref)
+{
+	struct mtk_apu_mdw_mem *mem = container_of(ref,
+						   struct mtk_apu_mdw_mem, ref);
+
+	if (mem->vaddr)
+		dma_free_coherent(mem->dev, mem->alloc_size, mem->vaddr,
+				  mem->dma_addr);
+	if (mem->dev)
+		put_device(mem->dev);
+	if (mem->apu)
+		mtk_apu_put(mem->apu);
+	kfree(mem);
+}
+
+static void mdw_mem_put(struct mtk_apu_mdw_mem *mem)
+{
+	kref_put(&mem->ref, mdw_mem_free);
+}
+
 static int mdw_dmabuf_attach(struct dma_buf *dbuf,
 			     struct dma_buf_attachment *attach)
 {
+	struct mtk_apu_mdw_mem *mem = dbuf->priv;
+
+	if (!mem || READ_ONCE(mem->removed))
+		return -ENODEV;
+	kref_get(&mem->ref);
 	return 0;
 }
 
 static void mdw_dmabuf_detach(struct dma_buf *dbuf,
 			      struct dma_buf_attachment *attach)
 {
+	struct mtk_apu_mdw_mem *mem = dbuf->priv;
+
+	if (mem)
+		mdw_mem_put(mem);
 }
 
 static struct sg_table *
@@ -439,11 +472,14 @@ mdw_dmabuf_map(struct dma_buf_attachment *attach,
 	struct sg_table *sgt;
 	int ret;
 
+	if (!mem || READ_ONCE(mem->removed))
+		return ERR_PTR(-ENODEV);
+
 	sgt = kzalloc_obj(*sgt);
 	if (!sgt)
 		return ERR_PTR(-ENOMEM);
 
-	ret = dma_get_sgtable(mem->apu->dev, sgt, mem->vaddr,
+	ret = dma_get_sgtable(mem->dev, sgt, mem->vaddr,
 			      mem->dma_addr, mem->alloc_size);
 	if (ret) {
 		kfree(sgt);
@@ -472,7 +508,7 @@ static int mdw_dmabuf_vmap(struct dma_buf *dbuf, struct iosys_map *map)
 {
 	struct mtk_apu_mdw_mem *mem = dbuf->priv;
 
-	if (!mem)
+	if (!mem || READ_ONCE(mem->removed))
 		return -ENODEV;
 	iosys_map_set_vaddr(map, mem->vaddr);
 	return 0;
@@ -486,32 +522,39 @@ static int mdw_dmabuf_mmap(struct dma_buf *dbuf, struct vm_area_struct *vma)
 {
 	struct mtk_apu_mdw_mem *mem = dbuf->priv;
 
+	if (!mem || READ_ONCE(mem->removed))
+		return -ENODEV;
 	if (vma->vm_pgoff)
 		return -EINVAL;
 
-	return dma_mmap_coherent(mem->apu->dev, vma, mem->vaddr,
+	return dma_mmap_coherent(mem->dev, vma, mem->vaddr,
 				 mem->dma_addr, mem->alloc_size);
 }
 
 static void mdw_dmabuf_release(struct dma_buf *dbuf)
 {
 	struct mtk_apu_mdw_mem *mem = dbuf->priv;
+	bool on_list = false;
 
 	if (!mem)
 		return;
 
 	mutex_lock(&mem->apu->mdw.mem_lock);
-	list_del(&mem->node);
-	if (mem->mapped) {
-		mem->mapped = false;
-		mdw_tbl_del_iova(mem->apu, mem->dma_addr,
-				 (u32)mem->alloc_size);
+	if (!mem->removed) {
+		mem->removed = true;
+		list_del(&mem->node);
+		if (mem->mapped) {
+			mem->mapped = false;
+			mdw_tbl_del_iova(mem->apu, mem->dma_addr,
+					 (u32)mem->alloc_size);
+		}
+		on_list = true;
 	}
 	mutex_unlock(&mem->apu->mdw.mem_lock);
 
-	dma_free_coherent(mem->apu->dev, mem->alloc_size, mem->vaddr,
-			  mem->dma_addr);
-	kfree(mem);
+	if (on_list)
+		mdw_mem_put(mem); /* list ownership */
+	mdw_mem_put(mem); /* dma-buf ownership */
 }
 
 static const struct dma_buf_ops mdw_dmabuf_ops = {
@@ -542,7 +585,7 @@ mdw_mem_from_handle(struct mtk_apu_dev *apu, u64 handle,
 		return NULL;
 	}
 	mem = dbuf->priv;
-	if (!mem || mem->apu != apu) {
+	if (!mem || mem->apu != apu || READ_ONCE(mem->removed)) {
 		dma_buf_put(dbuf);
 		return NULL;
 	}
@@ -570,8 +613,6 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 
 	if (args.in.op != MDW_MEM_IOCTL_ALLOC)
 		return -EINVAL;
-	if (!mtk_apu_is_powered(apu))
-		return -ESHUTDOWN;
 
 	size = args.in.alloc.size;
 	align = args.in.alloc.align ? args.in.alloc.align : PAGE_SIZE;
@@ -587,6 +628,10 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 	if (align < PAGE_SIZE)
 		align = PAGE_SIZE;
 
+	ret = mtk_apu_power_get(apu);
+	if (ret)
+		return ret;
+
 	/*
 	 * Keep the user-visible logical size for command-buffer/exec-info
 	 * size validation (vendor mdw_mem semantics), and use a separate
@@ -594,21 +639,32 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 	 */
 	alloc_size = PAGE_ALIGN(size);
 	mem = kzalloc_obj(*mem);
-	if (!mem)
-		return -ENOMEM;
+	if (!mem) {
+		ret = -ENOMEM;
+		goto err_put_power;
+	}
 	type = args.in.alloc.type;
 	flags = args.in.alloc.flags;
+	mem->dev = get_device(apu->dev);
+	if (!mem->dev) {
+		kfree(mem);
+		ret = -ENODEV;
+		goto err_put_power;
+	}
 	mem->apu = apu;
+	mtk_apu_get(apu);
+	kref_init(&mem->ref);
 	mem->size = size;
 	mem->alloc_size = alloc_size;
 	mem->type = type;
 	mem->buf_type = AMMU_DATA_BUF;
 	mem->flags = flags;
-	mem->vaddr = dma_alloc_coherent(apu->dev, mem->alloc_size,
+	mem->vaddr = dma_alloc_coherent(mem->dev, mem->alloc_size,
 					&mem->dma_addr, GFP_KERNEL);
 	if (!mem->vaddr) {
-		kfree(mem);
-		return -ENOMEM;
+		mdw_mem_put(mem);
+		ret = -ENOMEM;
+		goto err_put_power;
 	}
 	memset(mem->vaddr, 0, mem->alloc_size);
 	dma_addr = mem->dma_addr;
@@ -625,9 +681,10 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 	dbuf = dma_buf_export(&exp_info);
 	if (IS_ERR(dbuf)) {
 		ret = PTR_ERR(dbuf);
-		goto err_free;
+		mdw_mem_put(mem);
+		goto err_put_power;
 	}
-	mem->dbuf = dbuf;
+	kref_get(&mem->ref); /* dma-buf ownership */
 
 	mutex_lock(&apu->mdw.mem_lock);
 	list_add_tail(&mem->node, &apu->mdw.mems);
@@ -638,7 +695,7 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 		ret = fd;
 		/* dma_buf release drops the list entry and frees the memory. */
 		dma_buf_put(dbuf);
-		return ret;
+		goto err_put_power;
 	}
 
 	memset(&args, 0, sizeof(args));
@@ -646,18 +703,18 @@ static int mdw_mem_alloc_ioctl(struct mtk_apu_dev *apu, void __user *uarg)
 	if (copy_to_user(uarg, &args, sizeof(args))) {
 		dma_buf_put(dbuf);
 		put_unused_fd(fd);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto err_put_power;
 	}
 	dev_dbg(apu->dev,
 		"mdw mem alloc handle=%d type=%u size=%zu alloc=%zu dma=0x%llx flags=0x%llx\n",
 		fd, type, size, alloc_size, (u64)dma_addr, flags);
 	dma_buf_fd_install(dbuf, fd);
+	mtk_apu_power_put(apu);
 	return 0;
 
-err_free:
-	dma_free_coherent(apu->dev, mem->alloc_size, mem->vaddr,
-			  mem->dma_addr);
-	kfree(mem);
+err_put_power:
+	mtk_apu_power_put(apu);
 	return ret;
 }
 
@@ -1042,13 +1099,10 @@ remove:
 	return ret;
 }
 
-static int mdw_handshake(struct mtk_apu_dev *apu)
+static int mdw_handshake_locked(struct mtk_apu_dev *apu)
 {
 	struct mdw_ipi_msg msg, reply;
 	int ret, i;
-
-	if (!mtk_apu_is_powered(apu))
-		return -ESHUTDOWN;
 
 	dev_info(apu->dev, "mdw: handshake with RV33 firmware\n");
 
@@ -1127,6 +1181,18 @@ static int mdw_handshake(struct mtk_apu_dev *apu)
 	WRITE_ONCE(apu->mdw.handshake_done, true);
 	dev_info(apu->dev, "mdw: handshake done\n");
 	return 0;
+}
+
+static int mdw_handshake(struct mtk_apu_dev *apu)
+{
+	int ret;
+
+	ret = mtk_apu_power_get(apu);
+	if (ret)
+		return ret;
+	ret = mdw_handshake_locked(apu);
+	mtk_apu_power_put(apu);
+	return ret;
 }
 
 static void mdw_init_work(struct work_struct *work)
@@ -1454,8 +1520,8 @@ static u32 mdw_put_sc_v4(void *base, u32 ofs, struct mdw_subcmd_info *s,
 	return sizeof(*sc);
 }
 
-static int mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
-			u32 *ip_time_us, u64 *busy_ns, s32 *sc_ret)
+static int __mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
+			  u32 *ip_time_us, u64 *busy_ns, s32 *sc_ret)
 {
 	struct mdw_ipi_msg msg, reply;
 	u32 cb_size, wire_size, cb_alloc_size, adj_ofs, sc_ofs, cbinfo_ofs;
@@ -1469,9 +1535,6 @@ static int mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
 	u64 t0, t1;
 	int ret;
 	u32 version = apu->mdw.rv_version;
-
-	if (!mtk_apu_is_powered(apu))
-		return -ESHUTDOWN;
 
 	cb_size = version < 2 ? sizeof(struct mdw_rv_msg_cmd_v2) :
 		  (version == 3 ? sizeof(struct mdw_rv_msg_cmd_v3) :
@@ -1518,16 +1581,21 @@ static int mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
 					dev_warn(apu->dev,
 						 "mdw: invalid cmdbuf align=%u size=%u\n",
 						 cb->align, cb->size);
-					return -EINVAL;
+					ret = -EINVAL;
+					goto out_free;
 				}
 				if (off > MDW_CMD_COPY_MAX_SIZE ||
-				    (size_t)align > MDW_CMD_COPY_MAX_SIZE - off)
-					return -EINVAL;
+				    (size_t)align > MDW_CMD_COPY_MAX_SIZE - off) {
+					ret = -EINVAL;
+					goto out_free;
+				}
 				aligned = mdw_align_sz(off, align);
 				if (aligned > MDW_CMD_COPY_MAX_SIZE ||
 				    (size_t)cb->size >
-				    MDW_CMD_COPY_MAX_SIZE - aligned)
-					return -EINVAL;
+				    MDW_CMD_COPY_MAX_SIZE - aligned) {
+					ret = -EINVAL;
+					goto out_free;
+				}
 				off = aligned;
 				ref->copy_ofs = (u32)off;
 				off += cb->size;
@@ -1538,17 +1606,23 @@ static int mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
 		tbl_ofs = mdw_align_sz(off, 16);
 		if (tbl_ofs > MDW_CMD_COPY_MAX_SIZE ||
 		    sizeof(struct ammu_stable_info) >
-		    MDW_CMD_COPY_MAX_SIZE - tbl_ofs)
-			return -EINVAL;
+		    MDW_CMD_COPY_MAX_SIZE - tbl_ofs) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 		cb_copy_size = tbl_ofs + sizeof(struct ammu_stable_info);
 		cb_copy_alloc = PAGE_ALIGN(cb_copy_size);
-		if (cb_copy_alloc > MDW_CMD_COPY_MAX_SIZE)
-			return -EINVAL;
+		if (cb_copy_alloc > MDW_CMD_COPY_MAX_SIZE) {
+			ret = -EINVAL;
+			goto out_free;
+		}
 	}
 
 	buf = dma_alloc_coherent(apu->dev, cb_alloc_size, &da, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
 	memset(buf, 0, cb_alloc_size);
 	if (da > U32_MAX || (u64)da + cb_alloc_size - 1 > U32_MAX) {
 		ret = -ERANGE;
@@ -1816,6 +1890,19 @@ out_free:
 	return ret;
 }
 
+static int mdw_exec_cmd(struct mtk_apu_dev *apu, struct mdw_cmd_ctx *ctx,
+			u32 *ip_time_us, u64 *busy_ns, s32 *sc_ret)
+{
+	int ret;
+
+	ret = mtk_apu_power_get(apu);
+	if (ret)
+		return ret;
+	ret = __mdw_exec_cmd(apu, ctx, ip_time_us, busy_ns, sc_ret);
+	mtk_apu_power_put(apu);
+	return ret;
+}
+
 /* ===== dma-fence / sync_file support ===== */
 
 struct mdw_fence {
@@ -2037,18 +2124,22 @@ int mtk_apu_mdw_run_single(struct mtk_apu_dev *apu, u32 dev_type,
 		return -ENODEV;
 	if (!READ_ONCE(apu->mdw.handshake_done))
 		return -EAGAIN;
-	if (!mtk_apu_is_powered(apu))
-		return -ESHUTDOWN;
 	if (!device_va || device_va > U32_MAX || !size ||
 	    priority >= APU_MDW_PRIORITY_MAX)
 		return -EINVAL;
+
+	ret = mtk_apu_power_get(apu);
+	if (ret)
+		return ret;
 
 	exec_mem.size = exec_size;
 	exec_mem.alloc_size = exec_size;
 	exec_mem.vaddr = dma_alloc_coherent(apu->dev, exec_size,
 					    &exec_mem.dma_addr, GFP_KERNEL);
-	if (!exec_mem.vaddr)
+	if (!exec_mem.vaddr) {
+		mtk_apu_power_put(apu);
 		return -ENOMEM;
+	}
 	memset(exec_mem.vaddr, 0, exec_size);
 
 	sc.type = dev_type;
@@ -2072,7 +2163,7 @@ int mtk_apu_mdw_run_single(struct mtk_apu_dev *apu, u32 dev_type,
 			   (((u64)(uintptr_t)apu & 0xfffffff) << 32) |
 			   (ctx.cmd_id & 0xffffffff);
 
-	ret = mdw_exec_cmd(apu, &ctx, &ip_time, busy_ns, sc_ret);
+	ret = __mdw_exec_cmd(apu, &ctx, &ip_time, busy_ns, sc_ret);
 	ei = exec_mem.vaddr;
 	if (cmd_id)
 		*cmd_id = (u32)ctx.cmd_id;
@@ -2083,6 +2174,7 @@ int mtk_apu_mdw_run_single(struct mtk_apu_dev *apu, u32 dev_type,
 
 	dma_free_coherent(apu->dev, exec_size, exec_mem.vaddr,
 			  exec_mem.dma_addr);
+	mtk_apu_power_put(apu);
 	return ret;
 }
 
@@ -2440,16 +2532,19 @@ void mtk_apu_mdw_remove(struct mtk_apu_dev *apu)
 		mem = list_first_entry(&apu->mdw.mems,
 				       struct mtk_apu_mdw_mem, node);
 		list_del(&mem->node);
+		mem->removed = true;
 		if (mem->mapped) {
 			mem->mapped = false;
 			mdw_tbl_del_iova(apu, mem->dma_addr,
 					 (u32)mem->alloc_size);
 		}
-		/* Any still-open dma-buf fd must not touch freed memory. */
-		mem->dbuf->priv = NULL;
-		dma_free_coherent(apu->dev, mem->alloc_size, mem->vaddr,
-				  mem->dma_addr);
-		kfree(mem);
+		/*
+		 * Drop the list ownership reference.  Open dma-buf fds,
+		 * VMAs and importer attachments keep their own references
+		 * and only see mem->removed (their ops return -ENODEV)
+		 * until their final reference frees the coherent buffer.
+		 */
+		mdw_mem_put(mem);
 	}
 	mutex_unlock(&apu->mdw.mem_lock);
 	if (apu->mdw.stat_buf) {

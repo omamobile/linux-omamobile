@@ -776,6 +776,7 @@ config CHARGER_MT6370
 config CHARGER_MT6375
 	tristate "MediaTek MT6375 Charger Driver"
 	depends on MFD_MT6375
+	depends on IIO
 	select REGULATOR
 	help
 	  Say Y here to enable the switching battery charger embedded in the

@@ -89,6 +89,20 @@ properties:
       specify which pins group(ck/mi/mo/cs) spi controller used.
       This is an array.
 
+  mediatek,tee-only:
+    type: boolean
+    description:
+      The SPI controller is owned by the secure world (for example Kinibi
+      DrSpi), so the normal-world driver must not install chip select/timing
+      callbacks or program/reset the controller.
+
+  tee-only:
+    type: boolean
+    deprecated: true
+    description:
+      Legacy unprefixed alias of mediatek,tee-only accepted for compatibility
+      with stock device trees. Use mediatek,tee-only in new device trees.
+
 required:
   - compatible
   - reg

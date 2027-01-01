@@ -1139,7 +1139,7 @@ static void mt6375_chg_temp_work(struct work_struct *work)
 				ddata->charging = false;
 		} else {
 			ret = 0;
-			if (zone_changed || !ddata->charging) {
+			if (zone_changed || !ddata->charging || ddata->reapply) {
 				if (!ddata->limits[ddata->zone].ichg_ua) {
 					ret = -EINVAL;
 				} else {

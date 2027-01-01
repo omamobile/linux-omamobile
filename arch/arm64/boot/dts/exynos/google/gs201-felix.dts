@@ -558,7 +558,7 @@
 	 * st21nfc and st54spi) at 0x08, IRQ on gpa9-1, reset on gph1-5
 	 * (HSI1), reference clock the PMU's CLKOUT1 pad, as on the Pixel 7
 	 * Pro; from Google's gs201-felix-nfc.dtsi. The eSE side is not
-	 * described. Disabled until the nfc-test overlay.
+	 * described.
 	 */
 	nfc@8 {
 		compatible = "st,st54j-i2c", "st,st21nfcc-i2c";
@@ -568,11 +568,12 @@
 		reset-gpios = <&gph1 5 GPIO_ACTIVE_HIGH>;
 		pinctrl-0 = <&nfc_rst>;
 		pinctrl-names = "default";
-		status = "disabled";
 	};
 };
 
 &pinctrl_hsi1 {
+	status = "okay";
+
 	/* As stock: only the power-down state; the driver owns the level. */
 	nfc_rst: nfc-rst-pins {
 		samsung,pins = "gph1-5";

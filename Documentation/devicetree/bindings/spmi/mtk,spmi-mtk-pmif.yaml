@@ -98,8 +98,6 @@ required:
 dependencies:
   clocks: [ clock-names ]
   clock-names: [ clocks ]
-  interrupts: [ interrupt-names ]
-  interrupt-names: [ interrupts ]
 
 unevaluatedProperties: false
 

@@ -333,10 +333,14 @@
 &{/soc/modem@10209000} { status = "okay"; };
 
 /* Bring-up enable for TEE /mobicore and JIIOV fingerprint board control.
- * Not runtime-validated end to end on oulu yet.
+ * Not runtime-validated end to end on oulu yet.  SPI1 is tee-only (secure
+ * world DrSpi owns transfers), so the SPI core must not drive its CS/reset.
  */
 &mobicore { status = "okay"; };
-&oulu_spi1 { status = "okay"; };
+&oulu_spi1 {
+	mediatek,tee-only;
+	status = "okay";
+};
 &jiiov_tee { status = "okay"; };
 &fingerprint_goodix { status = "disabled"; };
 &oulu_mt6369_vfp { status = "okay"; };

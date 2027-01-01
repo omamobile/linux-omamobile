@@ -10,7 +10,8 @@
  * Android: JiiOV uses the ANC trustlet 0302 and DrSpi 031c, Goodix uses
  * GF_TA 0506 and DrGoodixUtils 0507, all in /app/mcRegistry.  The normal
  * world owns MT6369 VFP (3.3 V), reset GPIO155 and interrupt GPIO8.
- * Nodes stay disabled here and are enabled by a bring-up overlay.
+ * The board DTS enables the nodes directly for bring-up (not
+ * runtime-validated end to end on oulu yet).
  *
  * SPI1 pins: GPIO60 CLK, GPIO61 CSB, GPIO62 MO, GPIO63 MI (SPI1_MI on 63).
  * The pinctrl groups and state names mirror the stock oulu-fps.dtsi so the
@@ -76,10 +77,12 @@
 };
 
 /*
- * Stock marks SPI1 "tee-only" with mediatek,pad-select = <0>, <1>, because
- * DrSpi performs the transfers from the secure world while Kinibi runs.
- * SPI1 itself is described by the SoC DTSI; this fragment only adds the
- * fingerprint children, disabled by default.
+ * Stock marks SPI1 "tee-only" via the tee-only property (alongside
+ * mediatek,pad-select = <0>, <1>), because DrSpi performs the transfers
+ * from the secure world while Kinibi runs; the board DTS marks it
+ * mediatek,tee-only for the mainline SPI driver.  SPI1 itself is described
+ * by the SoC DTSI; this fragment only adds the fingerprint children,
+ * disabled by default, and the board DTS enables them for bring-up.
  */
 &oulu_spi1 {
 	#address-cells = <1>;

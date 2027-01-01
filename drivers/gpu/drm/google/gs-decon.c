@@ -213,6 +213,45 @@ static const struct drm_display_mode gs_decon_modes[] = {
 };
 
 /*
+ * The Pixel Fold's inner ANA6707 at 1840x2208, from Google's GPL
+ * panel-samsung-ana6707-f10.c (kernel/devices/google/felix), at the
+ * bootloader's 60 Hz.
+ */
+static const struct drm_display_mode ana6707_decon_modes[] = {
+	{
+		.clock = 1840 * 2250 * 60 / 1000,
+		.hdisplay = 1840,
+		.hsync_start = 1840,
+		.hsync_end = 1840,
+		.htotal = 1840,
+		.vdisplay = 2208,
+		.vsync_start = 2208 + 7,
+		.vsync_end = 2208 + 14,
+		.vtotal = 2250,
+		.width_mm = 123,
+		.height_mm = 148,
+		.type = DRM_MODE_TYPE_DRIVER,
+	},
+};
+
+struct gs_decon_panel {
+	const struct drm_display_mode *modes;
+	unsigned int num_modes;
+};
+
+#define GS_DECON_PANEL(m) { .modes = (m), .num_modes = ARRAY_SIZE(m) }
+
+static const struct gs_decon_panel gs_decon_panels[] = {
+	GS_DECON_PANEL(gs_decon_modes),
+};
+
+/* The Pixel 7 Pro's panel, or the Pixel Fold's inner one, on DECON0. */
+static const struct gs_decon_panel gs201_decon_panels[] = {
+	GS_DECON_PANEL(gs_decon_modes),
+	GS_DECON_PANEL(ana6707_decon_modes),
+};
+
+/*
  * TG4B/TG4C timings from panel-gs-tg4b.c and panel-gs-tg4c.c, at 60 Hz (the
  * bootloader's) and 120 Hz. TG4A uses different porches; DECON only needs
  * the active size and the totals.
@@ -233,6 +272,10 @@ static const struct drm_display_mode gs_decon_modes[] = {
 static const struct drm_display_mode tegu_decon_modes[] = {
 	TEGU_DECON_MODE(60),
 	TEGU_DECON_MODE(120),
+};
+
+static const struct gs_decon_panel tegu_decon_panels[] = {
+	GS_DECON_PANEL(tegu_decon_modes),
 };
 
 /*
@@ -259,9 +302,14 @@ static const struct drm_display_mode hk3_decon_modes[] = {
 	HK3_DECON_MODE(120),
 };
 
+static const struct gs_decon_panel hk3_decon_panels[] = {
+	GS_DECON_PANEL(hk3_decon_modes),
+};
+
 struct gs_decon_soc_data {
-	const struct drm_display_mode *modes;
-	unsigned int num_modes;
+	/* the panels this DECON is known to drive, told apart by size */
+	const struct gs_decon_panel *panels;
+	unsigned int num_panels;
 	u32 image_size_reg;
 	u32 source_offset_reg;
 	u32 shadow_update_mask;
@@ -277,8 +325,8 @@ struct gs_decon_soc_data {
 };
 
 static const struct gs_decon_soc_data gs201_decon_data = {
-	.modes = gs_decon_modes,
-	.num_modes = ARRAY_SIZE(gs_decon_modes),
+	.panels = gs201_decon_panels,
+	.num_panels = ARRAY_SIZE(gs201_decon_panels),
 	.image_size_reg = RDMA_IMG_SIZE,
 	.source_offset_reg = RDMA_SRC_OFFSET,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(SHD_REG_UP_REQ_ALL_WIN),
@@ -289,8 +337,8 @@ static const struct gs_decon_soc_data gs201_decon_data = {
  * found and tested on raven only, so they stay off for gs201.
  */
 static const struct gs_decon_soc_data gs101_decon_data = {
-	.modes = gs_decon_modes,
-	.num_modes = ARRAY_SIZE(gs_decon_modes),
+	.panels = gs_decon_panels,
+	.num_panels = ARRAY_SIZE(gs_decon_panels),
 	.image_size_reg = RDMA_IMG_SIZE,
 	.source_offset_reg = RDMA_SRC_OFFSET,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(SHD_REG_UP_REQ_ALL_WIN),
@@ -299,8 +347,8 @@ static const struct gs_decon_soc_data gs101_decon_data = {
 };
 
 static const struct gs_decon_soc_data zumapro_decon_data = {
-	.modes = tegu_decon_modes,
-	.num_modes = ARRAY_SIZE(tegu_decon_modes),
+	.panels = tegu_decon_panels,
+	.num_panels = ARRAY_SIZE(tegu_decon_panels),
 	.image_size_reg = 0x001c,
 	.source_offset_reg = 0x0018,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(0x3fff),
@@ -312,8 +360,8 @@ static const struct gs_decon_soc_data zumapro_decon_data = {
 
 /* G3 shares G4's CAL (cal_9865) and DECON0 registers. */
 static const struct gs_decon_soc_data zuma_decon_data = {
-	.modes = hk3_decon_modes,
-	.num_modes = ARRAY_SIZE(hk3_decon_modes),
+	.panels = hk3_decon_panels,
+	.num_panels = ARRAY_SIZE(hk3_decon_panels),
 	.image_size_reg = 0x001c,
 	.source_offset_reg = 0x0018,
 	.shadow_update_mask = SHD_REG_UP_REQ_FLIP(0x3fff),
@@ -334,6 +382,9 @@ struct gs_decon {
 
 	struct device *dev;
 	const struct gs_decon_soc_data *soc;
+	/* the panel's modes, picked by the boot scanout's size */
+	const struct drm_display_mode *modes;
+	unsigned int num_modes;
 	void __iomem *regs;
 	void __iomem *dma;
 	int irq_fs;
@@ -459,6 +510,7 @@ static int gs_decon_check_boot_state(struct gs_decon *dc)
 	u32 src = readl(dc->dma + RDMA_SRC_SIZE);
 	u32 addr = readl(dc->dma + RDMA_BASEADDR_Y8);
 	u32 source_width, source_height;
+	unsigned int i;
 
 	if ((global & run) != run) {
 		dev_err(dc->dev, "DECON is not running in command mode (GLOBAL_CON 0x%08x)\n",
@@ -477,9 +529,18 @@ static int gs_decon_check_boot_state(struct gs_decon *dc)
 	}
 	/* the source width is the stride in pixels */
 	dc->pitch = source_width * 4;
-	if (dc->width != dc->soc->modes[0].hdisplay ||
-	    dc->height != dc->soc->modes[0].vdisplay ||
-	    source_height != dc->height || dc->pitch < dc->width * 4) {
+	for (i = 0; i < dc->soc->num_panels; i++) {
+		const struct gs_decon_panel *panel = &dc->soc->panels[i];
+
+		if (dc->width == panel->modes[0].hdisplay &&
+		    dc->height == panel->modes[0].vdisplay) {
+			dc->modes = panel->modes;
+			dc->num_modes = panel->num_modes;
+			break;
+		}
+	}
+	if (!dc->modes || source_height != dc->height ||
+	    dc->pitch < dc->width * 4) {
 		dev_err(dc->dev, "unexpected scanout size %ux%u (source %ux%u)\n",
 			dc->width, dc->height, source_width, source_height);
 		return -ENODEV;
@@ -895,10 +956,10 @@ static unsigned int gs_decon_mode_hz(struct gs_decon *dc,
 {
 	int i;
 
-	for (i = 0; i < dc->soc->num_modes; i++)
-		if (drm_mode_equal(mode, &dc->soc->modes[i]) &&
-		    drm_mode_vrefresh(&dc->soc->modes[i]) <= dc->max_hz)
-			return drm_mode_vrefresh(&dc->soc->modes[i]);
+	for (i = 0; i < dc->num_modes; i++)
+		if (drm_mode_equal(mode, &dc->modes[i]) &&
+		    drm_mode_vrefresh(&dc->modes[i]) <= dc->max_hz)
+			return drm_mode_vrefresh(&dc->modes[i]);
 
 	return 0;
 }
@@ -1131,13 +1192,13 @@ static int gs_decon_connector_get_modes(struct drm_connector *connector)
 	struct gs_decon *dc = drm_to_decon(connector->dev);
 	int i, count = 0;
 
-	for (i = 0; i < dc->soc->num_modes; i++) {
-		unsigned int hz = drm_mode_vrefresh(&dc->soc->modes[i]);
+	for (i = 0; i < dc->num_modes; i++) {
+		unsigned int hz = drm_mode_vrefresh(&dc->modes[i]);
 		struct drm_display_mode *mode;
 
 		if (hz > dc->max_hz)
 			continue;
-		mode = drm_mode_duplicate(connector->dev, &dc->soc->modes[i]);
+		mode = drm_mode_duplicate(connector->dev, &dc->modes[i]);
 		if (!mode)
 			break;
 		if (hz == dc->max_hz)
@@ -1146,8 +1207,8 @@ static int gs_decon_connector_get_modes(struct drm_connector *connector)
 		drm_mode_probed_add(connector, mode);
 		count++;
 	}
-	connector->display_info.width_mm = dc->soc->modes[0].width_mm;
-	connector->display_info.height_mm = dc->soc->modes[0].height_mm;
+	connector->display_info.width_mm = dc->modes[0].width_mm;
+	connector->display_info.height_mm = dc->modes[0].height_mm;
 
 	return count;
 }

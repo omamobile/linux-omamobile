@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * JIIOV fingerprint sensor board-control and SPI proxy.
+ * JIIOV fingerprint sensor board-control driver.
  *
  * The JIIOV sensor on the Motorola Edge 2025 (oulu, MT6878) sits on SPI1
  * chip select 1 (GPIO60 CLK, GPIO61 CSB, GPIO62 MO, GPIO63 MI), with
@@ -44,6 +44,7 @@
 #include <linux/poll.h>
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
+#include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
 #include <linux/skbuff.h>
 #include <linux/spi/spi.h>
@@ -76,7 +77,7 @@ struct jiiov_fp {
 
 	struct mutex lock;	/* protects power, users, irq state, counters */
 	wait_queue_head_t readq;
-	wait_queue_head_t users_wq;
+	refcount_t refs;	/* device plus open files */
 	unsigned int users;
 	unsigned int clk_holds;
 	u32 irq_count;
@@ -97,6 +98,17 @@ static bool enable_on_boot;
 module_param(enable_on_boot, bool, 0444);
 MODULE_PARM_DESC(enable_on_boot,
 		 "Power the sensor and enable the IRQ at probe time");
+
+static void jiiov_fp_put(struct jiiov_fp *fp)
+{
+	if (refcount_dec_and_test(&fp->refs))
+		kfree(fp);
+}
+
+static void jiiov_fp_dev_put(void *data)
+{
+	jiiov_fp_put(data);
+}
 
 static void jiiov_fp_nl_input(struct sk_buff *skb)
 {
@@ -347,7 +359,10 @@ static long jiiov_fp_ioctl(struct file *file, unsigned int cmd,
 
 	if (_IOC_TYPE(cmd) == JIIOV_FP_STOCK_IOC_MAGIC) {
 		mutex_lock(&fp->lock);
-		ret = jiiov_fp_stock_ioctl(fp, cmd, uarg);
+		if (fp->removing)
+			ret = -ENODEV;
+		else
+			ret = jiiov_fp_stock_ioctl(fp, cmd, uarg);
 		mutex_unlock(&fp->lock);
 		return ret;
 	}
@@ -355,6 +370,10 @@ static long jiiov_fp_ioctl(struct file *file, unsigned int cmd,
 		return -ENOTTY;
 
 	mutex_lock(&fp->lock);
+	if (fp->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 	switch (cmd) {
 	case JIIOV_FP_IOC_POWER_ON:
 		ret = jiiov_fp_power_on_locked(fp);
@@ -381,6 +400,7 @@ static long jiiov_fp_ioctl(struct file *file, unsigned int cmd,
 		ret = -ENOTTY;
 		break;
 	}
+unlock:
 	mutex_unlock(&fp->lock);
 
 	return ret;
@@ -397,18 +417,25 @@ static ssize_t jiiov_fp_read(struct file *file, char __user *buf,
 	if (count < sizeof(st))
 		return -EINVAL;
 
-	mutex_lock(&fp->lock);
-	if (READ_ONCE(fp->irq_count) == fp->last_read) {
+	for (;;) {
+		mutex_lock(&fp->lock);
+		if (fp->removing) {
+			mutex_unlock(&fp->lock);
+			return -ENODEV;
+		}
+		if (READ_ONCE(fp->irq_count) != fp->last_read)
+			break;
 		mutex_unlock(&fp->lock);
 		if (file->f_flags & O_NONBLOCK)
 			return -EAGAIN;
 		ret = wait_event_interruptible(fp->readq,
 					       READ_ONCE(fp->irq_count) !=
-					       fp->last_read);
+					       fp->last_read ||
+					       READ_ONCE(fp->removing));
 		if (ret)
 			return ret;
-		mutex_lock(&fp->lock);
 	}
+
 	fp->last_read = READ_ONCE(fp->irq_count);
 	jiiov_fp_fill_status(fp, &st);
 	mutex_unlock(&fp->lock);
@@ -428,7 +455,9 @@ static __poll_t jiiov_fp_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &fp->readq, wait);
 	mutex_lock(&fp->lock);
-	if (READ_ONCE(fp->irq_count) != fp->last_read)
+	if (fp->removing)
+		mask = EPOLLERR | EPOLLHUP;
+	else if (READ_ONCE(fp->irq_count) != fp->last_read)
 		mask |= EPOLLIN | EPOLLRDNORM;
 	mutex_unlock(&fp->lock);
 
@@ -453,6 +482,7 @@ static int jiiov_fp_open(struct inode *inode, struct file *file)
 		jiiov_fp_irq_enable(fp, true);
 	}
 	fp->users++;
+	refcount_inc(&fp->refs);
 out:
 	mutex_unlock(&fp->lock);
 
@@ -463,15 +493,20 @@ static int jiiov_fp_release(struct inode *inode, struct file *file)
 {
 	struct jiiov_fp *fp = container_of(file->private_data, struct jiiov_fp,
 					    misc);
+	bool had_user = false;
 
 	mutex_lock(&fp->lock);
-	if (fp->users && !--fp->users) {
-		jiiov_fp_irq_enable(fp, false);
-		jiiov_fp_clk_release_all_locked(fp);
-		jiiov_fp_power_off_locked(fp);
-		wake_up_all(&fp->users_wq);
+	if (fp->users) {
+		had_user = true;
+		if (!--fp->users && !fp->removing) {
+			jiiov_fp_irq_enable(fp, false);
+			jiiov_fp_clk_release_all_locked(fp);
+			jiiov_fp_power_off_locked(fp);
+		}
 	}
 	mutex_unlock(&fp->lock);
+	if (had_user)
+		jiiov_fp_put(fp);
 
 	return 0;
 }
@@ -506,17 +541,16 @@ static void jiiov_fp_teardown(void *data)
 	struct jiiov_fp *fp = data;
 
 	/*
-	 * Stop new opens, remove the device node, and wait for every open
-	 * file to release before devres frees fp.  This also covers removal
-	 * of the parent SPI controller while /dev/jiiov_fp is held open.
+	 * Stop new opens, remove the device node, and quiesce the sensor.
+	 * Open descriptors keep fp alive through refs; they only return
+	 * -ENODEV (or EPOLLHUP) once removing is set, so teardown does not
+	 * block waiting for user space to close them.
 	 */
 	mutex_lock(&fp->lock);
 	fp->removing = true;
 	mutex_unlock(&fp->lock);
 
 	misc_deregister(&fp->misc);
-
-	wait_event(fp->users_wq, READ_ONCE(fp->users) == 0);
 
 	mutex_lock(&fp->lock);
 	if (fp->irq_enabled) {
@@ -526,6 +560,8 @@ static void jiiov_fp_teardown(void *data)
 	jiiov_fp_clk_release_all_locked(fp);
 	jiiov_fp_power_off_locked(fp);
 	mutex_unlock(&fp->lock);
+
+	wake_up_interruptible_all(&fp->readq);
 }
 
 static int jiiov_fp_probe(struct spi_device *spi)
@@ -547,7 +583,7 @@ static int jiiov_fp_probe(struct spi_device *spi)
 				     "invalid netlink-event %u\n",
 				     netlink_proto);
 
-	fp = devm_kzalloc(dev, sizeof(*fp), GFP_KERNEL);
+	fp = kzalloc_obj(*fp);
 	if (!fp)
 		return -ENOMEM;
 	fp->dev = dev;
@@ -556,7 +592,14 @@ static int jiiov_fp_probe(struct spi_device *spi)
 	spi_set_drvdata(spi, fp);
 	mutex_init(&fp->lock);
 	init_waitqueue_head(&fp->readq);
-	init_waitqueue_head(&fp->users_wq);
+	refcount_set(&fp->refs, 1);
+	/*
+	 * Registered first so devres runs it last: open descriptors keep
+	 * fp allocated until their release even if the device is removed.
+	 */
+	ret = devm_add_action_or_reset(dev, jiiov_fp_dev_put, fp);
+	if (ret)
+		return ret;
 
 	fp->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(fp->reset))
@@ -678,5 +721,5 @@ static struct spi_driver jiiov_fp_driver = {
 };
 module_spi_driver(jiiov_fp_driver);
 
-MODULE_DESCRIPTION("JIIOV fingerprint sensor board control and SPI proxy");
+MODULE_DESCRIPTION("JIIOV fingerprint sensor board control");
 MODULE_LICENSE("GPL");

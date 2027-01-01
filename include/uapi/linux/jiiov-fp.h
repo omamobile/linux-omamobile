@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 /*
- * Userspace interface of the JIIOV fingerprint board-control and SPI proxy
- * driver (Motorola Edge 2025 / MT6878, or any board using the jiiov,fingerprint
+ * Userspace interface of the JIIOV fingerprint board-control driver
+ * (Motorola Edge 2025 / MT6878, or any board using the jiiov,fingerprint
  * binding).
  *
  * On a stock phone the JIIOV ANC trustlet (Kinibi TA 0302) and DrSpi driver

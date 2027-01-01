@@ -533,12 +533,12 @@
  */
 &usi8 {
 	samsung,mode = <USI_MODE_I2C>;
-	status = "disabled";
+	status = "okay";
 };
 
 &hsi2c_8 {
 	clock-frequency = <400000>;
-	status = "disabled";
+	status = "okay";
 
 	led-controller@63 {
 		compatible = "ti,lm3644";

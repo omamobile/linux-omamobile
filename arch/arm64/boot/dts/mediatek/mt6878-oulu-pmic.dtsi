@@ -23,8 +23,9 @@
  *           mt6363_vcn13, mt6363_vrfio18, mt6363_vbuck1/2/4/5/6,
  *           mt6363_vsram_modem, pmic_adc, mt6363keys;
  *   MT6369: mt6369_vcn33_1, mt6369_vcn33_2, mt6369_vant18, mt6369_vmc,
- *           mt6369_vtp, mt6369_vfp, mt6369_adc, mt6369_efuse, plus fixed placeholders
- *           mt6369_vusb, mt6369_vaud28, mt6369_vio28, mt6369_vaux18;
+ *           mt6369_vtp, mt6369_vfp, oulu_mt6369_adc, mt6369_efuse, plus fixed
+ *           placeholders mt6369_vusb, mt6369_vaud28, mt6369_vio28,
+ *           mt6369_vaux18;
  *   MT6319: mt6319_6_vbuck1/2/4;
  *   MT6685: mt6685_mfd, mt6685_rtc, mt6685_clkbuf, mt6685_audclk,
  *           mt6685_consys.
@@ -428,8 +429,8 @@
 		};
 
 		/*
-		 * Thermal/codec efuse; the nvmem driver lands with the audio/thermal
-		 * bring-up stage, so keep the node disabled until then.
+		 * Thermal/codec efuse; no mainline nvmem driver or consumer
+		 * exists yet, so keep the node disabled.
 		 */
 		mt6369_efuse: efuse {
 			compatible = "mediatek,mt6373-efuse";

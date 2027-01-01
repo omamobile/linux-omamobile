@@ -3,9 +3,10 @@
  * Modular camera description for the Moto Edge 2025 (oulu, MT6878).
  *
  * Include this from the oulu board DTS once the MT6878 SoC DTSI provides
- * the labels used here: &soc, &topckgen, &oulu_pio, &spm, &gce, &oulu_i2c2/3/4/7/8/10
- * (added in mt6878-oulu-soc.dtsi) and &smi_common_disp. With the camera nodes disabled by default, an
- * overlay enables one gate at a time (see device/oulu/ports/camera.md).
+ * the labels used here: &soc, &topckgen, &oulu_pio, &spm, &gce,
+ * &oulu_i2c2/3/4/7/8/10 (from mt6878.dtsi and mt6878-oulu-soc.dtsi) and
+ * &smi_common_disp. With the camera nodes disabled by default, an overlay
+ * enables one gate at a time (see device/oulu/ports/camera.md).
  *
  * Node data (addresses, IRQs, supplies, GPIOs, clock IDs, mux ids) comes
  * from Motorola's GPL MT6878 oulu device tree sources:

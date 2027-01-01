@@ -70,21 +70,27 @@
 };
 
 /*
- * Verified oulu platform core hardware enabled in the minimal installable
- * DTB: power controllers, PMIC/regulators/charging/thermal, UFS, USB gadget
- * and the PMIC power/home keys.  Display, touch, GPU, keypad and optional
- * subsystems stay disabled until their follow-up driver series are applied.
+ * oulu platform core hardware enabled for bring-up in the minimal
+ * installable DTB: HWV power controller, PMIC/regulators/charging/thermal,
+ * UFS, USB gadget and the PMIC power/home keys.  The SPM power controller
+ * has no available domains in this stage, so it stays disabled until the
+ * display stage enables its first domain; display, touch, GPU, keypad and
+ * optional subsystems stay disabled until their follow-up driver series
+ * are applied.  Runtime validation on oulu is still pending.
  */
 &scpsys { status = "okay"; };
 &hwv { status = "okay"; };
 &hwv_spm { status = "okay"; };
 
 /*
- * Keep the live-validated power-domain gate state. Future-subsystem domains
+ * Keep the platform-stage power-domain gate state. Future-subsystem domains
  * stay disabled here and are enabled by their owning bring-up stage.
+ * The SPM controller cannot probe with zero available domains, so keep it
+ * disabled until the display stage enables power-domain@8 with it.
  */
 &oulu_pmic_adc { status = "disabled"; };
 &spm {
+	status = "disabled";
 	power-domain@1 { status = "disabled"; }; /* CONN */
 	power-domain@2 { status = "disabled"; }; /* AUDIO */
 	power-domain@3 { status = "disabled"; }; /* CSI_RX */
@@ -182,7 +188,7 @@
 &oulu_keypad { status = "disabled"; };
 
 /* ---------------- Stock-LK P0 compatibility contract ------------------- */
-/* Matches the live-validated unified DTB contract (no MKP/hypervisor nodes). */
+/* Matches the stock unified DTB P0 contract (no MKP/hypervisor nodes). */
 / {
 	/delete-node/ mkp;
 	/delete-node/ hypervisor;

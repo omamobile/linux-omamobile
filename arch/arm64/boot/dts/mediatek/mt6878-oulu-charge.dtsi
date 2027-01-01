@@ -13,8 +13,8 @@
  * as disabled skeletons.
  *
  * The fragment keeps every node disabled by default. The board DTS enables
- * the verified MT6375 ADC/charger/TCPC, NFG1000 gauge and battery thermal
- * zone with conservative limits (500 mA, 4.35 V, 150 mA EoC); the MT6375
+ * the MT6375 ADC/charger/TCPC, NFG1000 gauge and battery thermal zone for
+ * bring-up with conservative limits (500 mA, 4.35 V, 150 mA EoC); the MT6375
  * internal gauge stays disabled because the NFG1000 is the fitted gauge,
  * and Type-C PD sink contracts beyond 5 V stay gated on thermal validation.
  *

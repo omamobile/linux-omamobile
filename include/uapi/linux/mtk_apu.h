@@ -7,10 +7,11 @@
  *   drivers/misc/mediatek/apusys/mdla/common/mdla_ioctl.h
  * (commit e247395aa6017b7c7ed19ab7d3ffaa107075e9f2, Copyright (c) 2019
  * MediaTek Inc.). The vendor header encodes sizeof(struct ioctl_run_cmd)
- * in IOCTL_RUN_CMD_SYNC while the kernel copies struct ioctl_run_cmd_sync;
- * IOCTL_RUN_CMD_SYNC uses the correctly sized ioctl_run_cmd_sync word and
- * the vendor encoding is kept as IOCTL_RUN_CMD_SYNC_LEGACY for 72-byte
- * callers.
+ * (72 bytes) in IOCTL_RUN_CMD_SYNC while the vendor kernel and userspace
+ * use the full struct ioctl_run_cmd_sync (112 bytes). New callers use
+ * IOCTL_RUN_CMD_SYNC with the correctly sized word; the vendor wire word
+ * is kept as IOCTL_RUN_CMD_SYNC_VENDOR and also copies the full 112-byte
+ * structure for binary compatibility with vendor callers.
  *
  * The MDW ioctl block (/dev/apusys, APU_MDW_IOCTL_*) is a layout-exact copy
  * of
@@ -607,15 +608,17 @@ struct mdla_lock_power {
 #define IOC_MDLA ('\x1d')
 
 /*
- * The vendor ioctl encodes sizeof(struct ioctl_run_cmd) (72 bytes) even
- * though the kernel copies struct ioctl_run_cmd_sync (112 bytes). Use the
- * correctly sized word here and keep the vendor word as a legacy alias
- * restricted to the 72-byte header fields.
+ * The vendor ioctl word encodes sizeof(struct ioctl_run_cmd) (72 bytes)
+ * even though the vendor kernel and vendor userspace copy the full
+ * struct ioctl_run_cmd_sync (112 bytes). Use the correctly sized word for
+ * new callers; keep the vendor word as IOCTL_RUN_CMD_SYNC_VENDOR with the
+ * same full 112-byte payload for vendor binary compatibility.
  */
 #define IOCTL_MALLOC		_IOWR(IOC_MDLA, 0, struct ioctl_malloc)
 #define IOCTL_FREE		_IOWR(IOC_MDLA, 1, struct ioctl_malloc)
 #define IOCTL_RUN_CMD_SYNC	_IOWR(IOC_MDLA, 2, struct ioctl_run_cmd_sync)
-#define IOCTL_RUN_CMD_SYNC_LEGACY	_IOWR(IOC_MDLA, 2, struct ioctl_run_cmd)
+#define IOCTL_RUN_CMD_SYNC_VENDOR _IOWR(IOC_MDLA, 2, struct ioctl_run_cmd)
+#define IOCTL_RUN_CMD_SYNC_LEGACY IOCTL_RUN_CMD_SYNC_VENDOR
 #define IOCTL_RUN_CMD_ASYNC	_IOWR(IOC_MDLA, 3, struct ioctl_run_cmd_sync)
 #define IOCTL_WAIT_CMD		_IOWR(IOC_MDLA, 4, struct ioctl_wait_cmd)
 #define IOCTL_PERF_SET_EVENT	_IOWR(IOC_MDLA, 5, struct ioctl_perf)

@@ -25,6 +25,7 @@
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -32,6 +33,7 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
+#include <linux/rwsem.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
@@ -50,6 +52,8 @@
 #define MDLA_RV_DBG_SIZE	0x2000
 #define MDLA_DEFAULT_TIMEOUT	6000
 #define MDLA_IPI_TIMEOUT_MS	10
+/* Bounded drain window for a late reply after a timed-out READ request. */
+#define MDLA_IPI_DRAIN_MS	50
 
 /* enum MDLA_IPI_TYPE_0 / TYPE_1 from mdla_ipi.h. */
 enum mdla_ipi_type0 {
@@ -113,6 +117,13 @@ struct mtk_mdla_dev {
 	struct device *apu_dev;
 	struct miscdevice misc;
 	struct dentry *dbg_root;
+
+	/* file lifetime and teardown serialization */
+	struct kref refs;
+	struct rw_semaphore op_lock;
+	bool removed;
+	/* protects cfg/debug buffer pointers and allocation state */
+	struct mutex cfg_lock;
 	u32 version;
 	u32 core_num;
 	u32 timeout_ms;
@@ -146,6 +157,15 @@ struct mtk_mdla_dev {
 	bool tx_pending;
 	u32 tx_expect_type0;
 	u16 tx_expect_type1;
+	/*
+	 * A timed-out READ request may still get a late reply with the same
+	 * type0/type1; mark the channel dirty and drain that reply during a
+	 * bounded window before issuing the next READ.
+	 */
+	bool tx_dirty;
+	u32 tx_dirty_type0;
+	u16 tx_dirty_type1;
+	struct completion tx_drain;
 	struct delayed_work addr_work;
 	u32 tx_sends;
 	u32 tx_errors;
@@ -156,6 +176,31 @@ struct mtk_mdla_dev {
 };
 
 static struct mtk_mdla_dev *g_mdla;
+static DEFINE_MUTEX(g_mdla_lock);
+
+static void mtk_mdla_free_state(struct kref *ref)
+{
+	struct mtk_mdla_dev *mdla = container_of(ref, struct mtk_mdla_dev, refs);
+
+	kfree(mdla);
+}
+
+static void mtk_mdla_put(struct mtk_mdla_dev *mdla)
+{
+	kref_put(&mdla->refs, mtk_mdla_free_state);
+}
+
+static struct mtk_mdla_dev *mtk_mdla_get(void)
+{
+	struct mtk_mdla_dev *mdla;
+
+	mutex_lock(&g_mdla_lock);
+	mdla = g_mdla;
+	if (mdla)
+		kref_get(&mdla->refs);
+	mutex_unlock(&g_mdla_lock);
+	return mdla;
+}
 
 static int mtk_mdla_alloc_debug_mem(struct mtk_mdla_dev *mdla);
 static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla);
@@ -183,6 +228,18 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 		return ret;
 
 	if (dir == MDLA_IPI_READ) {
+		bool dirty;
+
+		spin_lock_irqsave(&mdla->tx_lock, flags);
+		dirty = mdla->tx_dirty;
+		spin_unlock_irqrestore(&mdla->tx_lock, flags);
+		if (dirty) {
+			wait_for_completion_timeout(&mdla->tx_drain,
+						    msecs_to_jiffies(MDLA_IPI_DRAIN_MS));
+			spin_lock_irqsave(&mdla->tx_lock, flags);
+			mdla->tx_dirty = false;
+			spin_unlock_irqrestore(&mdla->tx_lock, flags);
+		}
 		spin_lock_irqsave(&mdla->tx_lock, flags);
 		reinit_completion(&mdla->tx_ack);
 		mdla->tx_reply_valid = false;
@@ -210,22 +267,29 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 		unsigned long ack_timeout = msecs_to_jiffies(timeout_ms ?:
 							    MDLA_IPI_TIMEOUT_MS);
 
-		if (!wait_for_completion_timeout(&mdla->tx_ack,
-						 ack_timeout)) {
-			spin_lock_irqsave(&mdla->tx_lock, flags);
+		wait_for_completion_timeout(&mdla->tx_ack, ack_timeout);
+
+		spin_lock_irqsave(&mdla->tx_lock, flags);
+		if (mdla->tx_pending) {
+			/*
+			 * No matching reply: mark the channel dirty so a late
+			 * same-type reply is drained before reusing this window.
+			 */
 			mdla->tx_pending = false;
 			mdla->tx_reply_valid = false;
+			mdla->tx_dirty = true;
+			mdla->tx_dirty_type0 = type0;
+			mdla->tx_dirty_type1 = (u16)type1;
+			reinit_completion(&mdla->tx_drain);
 			spin_unlock_irqrestore(&mdla->tx_lock, flags);
 			mdla->tx_errors++;
 			rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
 			return -ETIMEDOUT;
 		}
-		spin_lock_irqsave(&mdla->tx_lock, flags);
-		reply_valid = mdla->tx_reply_valid && !mdla->tx_pending;
+		reply_valid = mdla->tx_reply_valid;
 		if (reply_valid && reply)
 			*reply = mdla->tx_reply;
 		mdla->tx_reply_valid = false;
-		mdla->tx_pending = false;
 		spin_unlock_irqrestore(&mdla->tx_lock, flags);
 		if (!reply_valid) {
 			rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
@@ -239,6 +303,19 @@ static int mtk_mdla_send_ipi_locked(struct mtk_mdla_dev *mdla, u32 type0,
 	return 0;
 }
 
+static int mtk_mdla_send_ipi_unpinned(struct mtk_mdla_dev *mdla, u32 type0,
+				      u32 type1, u32 dir, u64 data,
+				      struct mdla_ipi_msg *reply, u32 timeout_ms)
+{
+	int ret;
+
+	mutex_lock(&mdla->ipi_lock);
+	ret = mtk_mdla_send_ipi_locked(mdla, type0, type1, dir, data, reply,
+				       timeout_ms);
+	mutex_unlock(&mdla->ipi_lock);
+	return ret;
+}
+
 static int mtk_mdla_send_ipi(struct mtk_mdla_dev *mdla, u32 type0, u32 type1,
 			     u32 dir, u64 data, struct mdla_ipi_msg *reply,
 			     u32 timeout_ms)
@@ -247,66 +324,114 @@ static int mtk_mdla_send_ipi(struct mtk_mdla_dev *mdla, u32 type0, u32 type1,
 
 	if (!mdla)
 		return -ENODEV;
-	mutex_lock(&mdla->ipi_lock);
-	ret = mtk_mdla_send_ipi_locked(mdla, type0, type1, dir, data, reply,
-				       timeout_ms);
-	mutex_unlock(&mdla->ipi_lock);
+	if (mdla->apu) {
+		ret = mtk_apu_power_get(mdla->apu);
+		if (ret)
+			return ret;
+	}
+	ret = mtk_mdla_send_ipi_unpinned(mdla, type0, type1, dir, data,
+					 reply, timeout_ms);
+	if (mdla->apu)
+		mtk_apu_power_put(mdla->apu);
 	return ret;
 }
 
 static int mtk_mdla_send_addr_info(struct mtk_mdla_dev *mdla)
 {
+	bool cfg_valid;
+	dma_addr_t cfg0_da, cfg1_da, backup_da, dbg_da, rv_dbg_da;
+	size_t backup_size, dbg_size, rv_dbg_size;
 	int ret = 0, r;
 
 	if (!mdla)
 		return 0;
-	if (mdla->cfg_wanted && !mdla->cfg_valid && mdla->apu &&
-	    mtk_apu_is_powered(mdla->apu))
-		mtk_mdla_alloc_cfg(mdla);
+	if (!mdla->apu)
+		return -ENODEV;
+	mtk_mdla_alloc_cfg(mdla);
+
+	/*
+	 * Pin the APU across the snapshot and all address IPIs so a power-off
+	 * cannot tear down the APU between them; use the unpinned sender to
+	 * avoid a nested power reference.
+	 */
+	ret = mtk_apu_power_get(mdla->apu);
+	if (ret)
+		return ret;
+
+	/*
+	 * Snapshot the coherent-buffer addresses under cfg_lock so a
+	 * concurrent allocation/free cannot change them while the IPIs are
+	 * sent.  Buffer frees are serialized against callers/remove.
+	 */
+	mutex_lock(&mdla->cfg_lock);
+	cfg_valid = mdla->cfg_valid;
+	cfg0_da = mdla->cfg0_da;
+	cfg1_da = mdla->cfg1_da;
+	backup_da = mdla->backup_da;
+	backup_size = mdla->backup_size;
+	dbg_da = mdla->dbg_da;
+	dbg_size = mdla->dbg_size;
+	rv_dbg_da = mdla->rv_dbg_da;
+	rv_dbg_size = mdla->rv_dbg_size;
+	mutex_unlock(&mdla->cfg_lock);
+
 	/*
 	 * Vendor mdla_plat_send_addr_info(): BOOT/MAIN only when cfg0/cfg1 are
 	 * valid staged buffers; backup/dbg/rv_dbg are sent independently.  On
 	 * the stock secure-preload path cfg_valid is false, so RV33 keeps the
 	 * secure_info offsets loaded by LK/ATF.
 	 */
-	if (mdla->cfg_valid && mdla->cfg0_da && mdla->cfg1_da) {
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_BOOT,
-				      MDLA_IPI_WRITE, (u64)mdla->cfg0_da, NULL, 0);
+	if (cfg_valid && cfg0_da && cfg1_da) {
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_BOOT,
+					       MDLA_IPI_WRITE, (u64)cfg0_da, NULL,
+					       0);
 		ret |= r;
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_MAIN,
-				      MDLA_IPI_WRITE, (u64)mdla->cfg1_da, NULL, 0);
-		ret |= r;
-	}
-	if (mdla->backup_da) {
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR,
-				      MDLA_IPI_ADDR_BACKUP_DATA, MDLA_IPI_WRITE,
-				      (u64)mdla->backup_da, NULL, 0);
-		ret |= r;
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR,
-				      MDLA_IPI_ADDR_BACKUP_DATA_SZ,
-				      MDLA_IPI_WRITE, mdla->backup_size, NULL,
-				      0);
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_MAIN,
+					       MDLA_IPI_WRITE, (u64)cfg1_da, NULL,
+					       0);
 		ret |= r;
 	}
-	if (mdla->dbg_da) {
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_DBG_DATA,
-				      MDLA_IPI_WRITE, (u64)mdla->dbg_da, NULL, 0);
+	if (backup_da) {
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_BACKUP_DATA,
+					       MDLA_IPI_WRITE, (u64)backup_da,
+					       NULL, 0);
 		ret |= r;
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_DBG_DATA_SZ,
-				      MDLA_IPI_WRITE, mdla->dbg_size, NULL, 0);
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_BACKUP_DATA_SZ,
+					       MDLA_IPI_WRITE, backup_size, NULL,
+					       0);
 		ret |= r;
 	}
-	if (mdla->rv_dbg_da) {
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_RV_DATA,
-				      MDLA_IPI_WRITE, (u64)mdla->rv_dbg_da, NULL,
-				      0);
+	if (dbg_da) {
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_DBG_DATA,
+					       MDLA_IPI_WRITE, (u64)dbg_da, NULL,
+					       0);
 		ret |= r;
-		r = mtk_mdla_send_ipi(mdla, MDLA_IPI_ADDR, MDLA_IPI_ADDR_RV_DATA_SZ,
-				      MDLA_IPI_WRITE, mdla->rv_dbg_size, NULL, 0);
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_DBG_DATA_SZ,
+					       MDLA_IPI_WRITE, dbg_size, NULL,
+					       0);
+		ret |= r;
+	}
+	if (rv_dbg_da) {
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_RV_DATA,
+					       MDLA_IPI_WRITE, (u64)rv_dbg_da,
+					       NULL, 0);
+		ret |= r;
+		r = mtk_mdla_send_ipi_unpinned(mdla, MDLA_IPI_ADDR,
+					       MDLA_IPI_ADDR_RV_DATA_SZ,
+					       MDLA_IPI_WRITE, rv_dbg_size, NULL,
+					       0);
 		ret |= r;
 	}
 	if (ret)
 		dev_warn(mdla->dev, "mdla addr info IPI failed: %d\n", ret);
+	mtk_apu_power_put(mdla->apu);
 	return ret;
 }
 
@@ -337,19 +462,24 @@ static void mtk_mdla_handle_microp(struct mtk_mdla_dev *mdla,
 static int mtk_mdla_tx_cb(struct rpmsg_device *rpdev, void *data, int len,
 			  void *priv, u32 src)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
 	struct mdla_ipi_msg *msg = data;
 	unsigned long flags;
-	bool matched = false;
+	bool matched = false, drained = false;
+	int ret = 0;
 
+	if (len < sizeof(*msg)) {
+		pr_warn("mdla-tx short message %d\n", len);
+		return -EINVAL;
+	}
+	mdla = mtk_mdla_get();
 	if (!mdla) {
 		pr_info("mdla-tx: %d-byte message before platform device\n", len);
 		return 0;
 	}
-	if (len < sizeof(*msg)) {
-		dev_warn(mdla->dev, "mdla-tx short message %d\n", len);
-		return -EINVAL;
-	}
+	down_read(&mdla->op_lock);
+	if (READ_ONCE(mdla->removed))
+		goto out;
 	if (msg->type0 == MDLA_IPI_MICROP_MSG) {
 		dev_err(mdla->dev,
 			"mdla-tx MICROP_MSG on tx channel type1=%u data=0x%llx\n",
@@ -366,66 +496,94 @@ static int mtk_mdla_tx_cb(struct rpmsg_device *rpdev, void *data, int len,
 			mdla->tx_reply_valid = true;
 			mdla->tx_pending = false;
 			matched = true;
+		} else if (!mdla->tx_pending && mdla->tx_dirty &&
+			   msg->type0 == mdla->tx_dirty_type0 &&
+			   msg->type1 == mdla->tx_dirty_type1) {
+			mdla->tx_dirty = false;
+			drained = true;
 		}
 		spin_unlock_irqrestore(&mdla->tx_lock, flags);
-		if (!matched)
+		if (drained)
+			dev_dbg(mdla->dev,
+				"mdla-tx drained late reply type0=%u type1=%u\n",
+				msg->type0, msg->type1);
+		else if (!matched)
 			dev_dbg(mdla->dev,
 				"mdla-tx ignoring stale reply type0=%u type1=%u\n",
 				msg->type0, msg->type1);
 	}
 	if (matched)
 		complete(&mdla->tx_ack);
-	if (mdla->tx_rpdev && mdla->tx_rpdev->ept)
-		rpmsg_sendto(mdla->tx_rpdev->ept, NULL, 0, 1);
-	return 0;
+	if (drained)
+		complete(&mdla->tx_drain);
+out:
+	if (rpdev && rpdev->ept)
+		rpmsg_sendto(rpdev->ept, NULL, 0, 1);
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
+	return ret;
 }
 
 static int mtk_mdla_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
 			  void *priv, u32 src)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
 	struct mdla_ipi_msg *msg = data;
 	struct mdla_ipi_msg ack;
-	int ret;
+	int ret = 0;
 
+	if (len < sizeof(*msg)) {
+		pr_warn("mdla-rx short message %d\n", len);
+		return -EINVAL;
+	}
+	mdla = mtk_mdla_get();
 	if (!mdla) {
 		pr_info("mdla-rx: %d-byte message before platform device\n", len);
 		return 0;
 	}
-	if (len < sizeof(*msg)) {
-		dev_warn(mdla->dev, "mdla-rx short message %d\n", len);
-		return -EINVAL;
-	}
+	down_read(&mdla->op_lock);
+	if (READ_ONCE(mdla->removed))
+		goto out;
 	mdla->rx_msgs++;
 	if (msg->type0 != MDLA_IPI_MICROP_MSG) {
 		dev_err(mdla->dev,
 			"mdla-rx non-MICROP message type0=%u type1=%u\n",
 			msg->type0, msg->type1);
-		return 0;
+		goto out;
 	}
 	mtk_mdla_handle_microp(mdla, msg);
-	if (!rpdev || !rpdev->ept)
-		return 0;
-	ack.type0 = msg->type0;
-	ack.type1 = msg->type1;
-	ack.dir = msg->dir;
-	ack.data = msg->data;
-	ret = rpmsg_send(rpdev->ept, &ack, sizeof(ack));
-	if (ret)
-		dev_warn(mdla->dev, "mdla-rx ack send failed: %d\n", ret);
-	return 0;
+	if (rpdev && rpdev->ept) {
+		ack.type0 = msg->type0;
+		ack.type1 = msg->type1;
+		ack.dir = msg->dir;
+		ack.data = msg->data;
+		ret = rpmsg_send(rpdev->ept, &ack, sizeof(ack));
+		if (ret)
+			dev_warn(mdla->dev,
+				 "mdla-rx ack send failed: %d\n", ret);
+	}
+out:
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
+	return ret;
 }
 
 static int mtk_mdla_tx_probe(struct rpmsg_device *rpdev)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
 	int ret;
 
 	dev_info(&rpdev->dev, "mdla-tx rpmsg channel: name=%s src=0x%x\n",
 		 rpdev->id.name, rpdev->src);
+	mdla = mtk_mdla_get();
 	if (!mdla)
 		return 0;
+	down_read(&mdla->op_lock);
+	if (READ_ONCE(mdla->removed))
+		goto out;
+	mutex_lock(&mdla->ipi_lock);
 	mdla->tx_rpdev = rpdev;
+	mutex_unlock(&mdla->ipi_lock);
 	/* The channel appears after RV33 boot, inside the APU power window. */
 	ret = mtk_mdla_alloc_cfg(mdla);
 	if (ret)
@@ -439,36 +597,66 @@ static int mtk_mdla_tx_probe(struct rpmsg_device *rpdev)
 			 ret);
 	/* Match vendor mdla_plat_up_init(): publish cfg after 1 s. */
 	schedule_delayed_work(&mdla->addr_work, msecs_to_jiffies(1000));
+out:
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
 	return 0;
 }
 
 static void mtk_mdla_tx_remove(struct rpmsg_device *rpdev)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
+	unsigned long flags;
 
-	if (mdla && mdla->tx_rpdev == rpdev) {
-		cancel_delayed_work_sync(&mdla->addr_work);
-		mdla->tx_rpdev = NULL;
-	}
+	mdla = mtk_mdla_get();
+	if (!mdla)
+		return;
+	down_read(&mdla->op_lock);
+	if (READ_ONCE(mdla->removed) || mdla->tx_rpdev != rpdev)
+		goto out;
+	cancel_delayed_work_sync(&mdla->addr_work);
+	mutex_lock(&mdla->ipi_lock);
+	mdla->tx_rpdev = NULL;
+	spin_lock_irqsave(&mdla->tx_lock, flags);
+	mdla->tx_pending = false;
+	mdla->tx_reply_valid = false;
+	mdla->tx_dirty = false;
+	spin_unlock_irqrestore(&mdla->tx_lock, flags);
+	mutex_unlock(&mdla->ipi_lock);
+out:
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
 }
 
 static int mtk_mdla_rx_probe(struct rpmsg_device *rpdev)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
 
 	dev_info(&rpdev->dev, "mdla-rx rpmsg channel: name=%s src=0x%x\n",
 		 rpdev->id.name, rpdev->src);
-	if (mdla)
-		mdla->rx_rpdev = rpdev;
+	mdla = mtk_mdla_get();
+	if (!mdla)
+		return 0;
+	down_read(&mdla->op_lock);
+	if (!READ_ONCE(mdla->removed))
+		WRITE_ONCE(mdla->rx_rpdev, rpdev);
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
 	return 0;
 }
 
 static void mtk_mdla_rx_remove(struct rpmsg_device *rpdev)
 {
-	struct mtk_mdla_dev *mdla = g_mdla;
+	struct mtk_mdla_dev *mdla;
 
-	if (mdla && mdla->rx_rpdev == rpdev)
-		mdla->rx_rpdev = NULL;
+	mdla = mtk_mdla_get();
+	if (!mdla)
+		return;
+	down_read(&mdla->op_lock);
+	if (!READ_ONCE(mdla->removed) && READ_ONCE(mdla->rx_rpdev) == rpdev)
+		WRITE_ONCE(mdla->rx_rpdev, NULL);
+	up_read(&mdla->op_lock);
+	mtk_mdla_put(mdla);
 }
 
 static const struct rpmsg_device_id mtk_mdla_tx_id_table[] = {
@@ -542,6 +730,12 @@ static long mtk_mdla_run_sync_common(struct mtk_mdla_dev *mdla,
 	u32 cmd_id = 0;
 	int ret;
 
+	/* Never report MDLA_CMD_SUCCESS unless the command actually ran. */
+	cs->res.result = MDLA_CMD_TIMEOUT;
+	cs->res.id = 0;
+	cs->res.queue_time = 0;
+	cs->res.busy_time = 0;
+	cs->res.bandwidth = 0;
 	if (cs->mdla_id >= mdla->core_num) {
 		ret = -EINVAL;
 		goto out;
@@ -607,34 +801,30 @@ static long mtk_mdla_run_sync(struct mtk_mdla_dev *mdla, void __user *uarg)
 }
 
 /*
- * Legacy vendor word: only copy the advertised ioctl_run_cmd size so a
- * caller that allocates 72 bytes never gets 40 bytes written past it.
+ * Vendor word compatibility: the vendor header encodes 72 bytes in the
+ * ioctl word but both the vendor kernel and vendor userspace use the full
+ * 112-byte struct ioctl_run_cmd_sync.  Copy the full vendor payload so
+ * mdla_id and all ioctl_wait_cmd result fields are preserved; new callers
+ * use IOCTL_RUN_CMD_SYNC whose _IOC_SIZE matches this payload.
  */
-static long mtk_mdla_run_sync_legacy(struct mtk_mdla_dev *mdla,
+static long mtk_mdla_run_sync_vendor(struct mtk_mdla_dev *mdla,
 				     void __user *uarg)
 {
-	struct ioctl_run_cmd req;
-	struct ioctl_run_cmd_sync cs = {};
+	struct ioctl_run_cmd_sync cs;
 	long ret;
 
-	if (copy_from_user(&req, uarg, sizeof(req)))
+	if (copy_from_user(&cs, uarg, sizeof(cs)))
 		return -EFAULT;
-	cs.req = req;
 	ret = mtk_mdla_run_sync_common(mdla, &cs);
-	req = cs.req;
-	if (copy_to_user(uarg, &req, sizeof(req)))
+	if (copy_to_user(uarg, &cs, sizeof(cs)))
 		return -EFAULT;
 	return ret;
 }
 
-static long mtk_mdla_ioctl(struct file *file, unsigned int cmd,
-			   unsigned long arg)
+static long mtk_mdla_ioctl_locked(struct mtk_mdla_dev *mdla,
+				  unsigned int cmd, unsigned long arg)
 {
-	struct mtk_mdla_dev *mdla = file->private_data;
 	void __user *uarg = (void __user *)arg;
-
-	if (!mdla)
-		return -ENODEV;
 
 	switch (cmd) {
 	case IOCTL_CONFIG: {
@@ -668,8 +858,8 @@ static long mtk_mdla_ioctl(struct file *file, unsigned int cmd,
 	}
 	case IOCTL_RUN_CMD_SYNC:
 		return mtk_mdla_run_sync(mdla, uarg);
-	case IOCTL_RUN_CMD_SYNC_LEGACY:
-		return mtk_mdla_run_sync_legacy(mdla, uarg);
+	case IOCTL_RUN_CMD_SYNC_VENDOR:
+		return mtk_mdla_run_sync_vendor(mdla, uarg);
 	case IOCTL_RUN_CMD_ASYNC:
 	case IOCTL_WAIT_CMD:
 		return -EOPNOTSUPP;
@@ -759,18 +949,54 @@ static long mtk_mdla_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+static long mtk_mdla_ioctl(struct file *file, unsigned int cmd,
+			   unsigned long arg)
+{
+	struct mtk_mdla_dev *mdla = file->private_data;
+	long ret;
+
+	if (!mdla)
+		return -ENODEV;
+	down_read(&mdla->op_lock);
+	if (READ_ONCE(mdla->removed))
+		ret = -ENODEV;
+	else
+		ret = mtk_mdla_ioctl_locked(mdla, cmd, arg);
+	up_read(&mdla->op_lock);
+	return ret;
+}
+
 static int mtk_mdla_open(struct inode *inode, struct file *file)
 {
 	struct miscdevice *misc = file->private_data;
 	struct mtk_mdla_dev *mdla = container_of(misc, struct mtk_mdla_dev, misc);
 
+	/*
+	 * misc_open() holds misc_mtx, which misc_deregister() takes before the
+	 * remove path drops the probe reference, so the object is alive here.
+	 */
+	kref_get(&mdla->refs);
+	if (READ_ONCE(mdla->removed)) {
+		mtk_mdla_put(mdla);
+		return -ENODEV;
+	}
 	file->private_data = mdla;
+	return 0;
+}
+
+static int mtk_mdla_release(struct inode *inode, struct file *file)
+{
+	struct mtk_mdla_dev *mdla = file->private_data;
+
+	if (mdla)
+		mtk_mdla_put(mdla);
 	return 0;
 }
 
 static const struct file_operations mtk_mdla_fops = {
 	.owner = THIS_MODULE,
 	.open = mtk_mdla_open,
+	.release = mtk_mdla_release,
 	.unlocked_ioctl = mtk_mdla_ioctl,
 	.llseek = noop_llseek,
 };
@@ -778,25 +1004,43 @@ static const struct file_operations mtk_mdla_fops = {
 static int mtk_mdla_dbg_info(struct seq_file *s, void *data)
 {
 	struct mtk_mdla_dev *mdla = s->private;
+	bool cfg_valid;
+	dma_addr_t cfg0_da, cfg1_da, backup_da, dbg_da, rv_dbg_da;
+	size_t backup_size, dbg_size, rv_dbg_size;
+	void *cfg0, *cfg1;
+
+	mutex_lock(&mdla->cfg_lock);
+	cfg_valid = mdla->cfg_valid;
+	cfg0 = mdla->cfg0;
+	cfg1 = mdla->cfg1;
+	cfg0_da = mdla->cfg0_da;
+	cfg1_da = mdla->cfg1_da;
+	backup_da = mdla->backup_da;
+	backup_size = mdla->backup_size;
+	dbg_da = mdla->dbg_da;
+	dbg_size = mdla->dbg_size;
+	rv_dbg_da = mdla->rv_dbg_da;
+	rv_dbg_size = mdla->rv_dbg_size;
+	mutex_unlock(&mdla->cfg_lock);
 
 	seq_printf(s, "version: 0x%08x cores: %u boot_method: %s\n",
 		   mdla->version, mdla->core_num, mdla->boot_method);
 	seq_printf(s, "tx_rpmsg: %s rx_rpmsg: %s sends: %u errors: %u rx_msgs: %u microp: %u\n",
-		   mdla->tx_rpdev ? "ready" : "absent",
-		   mdla->rx_rpdev ? "ready" : "absent",
+		   READ_ONCE(mdla->tx_rpdev) ? "ready" : "absent",
+		   READ_ONCE(mdla->rx_rpdev) ? "ready" : "absent",
 		   mdla->tx_sends, mdla->tx_errors, mdla->rx_msgs,
 		   mdla->microp_msgs);
 	seq_printf(s, "cfg0: kva=%p da=0x%llx cfg1: kva=%p da=0x%llx valid: %s\n",
-		   mdla->cfg0, (u64)mdla->cfg0_da, mdla->cfg1,
-		   (u64)mdla->cfg1_da, str_yes_no(mdla->cfg_valid));
-	if (mdla->cfg_valid)
+		   cfg0, (u64)cfg0_da, cfg1, (u64)cfg1_da,
+		   str_yes_no(cfg_valid));
+	if (cfg_valid)
 		seq_puts(s, "cfg staging: explicit boot-method buffers valid; BOOT/MAIN IPIs enabled\n");
 	else
 		seq_puts(s, "cfg staging: secure_info default; BOOT/MAIN IPIs skipped (RV33 loads MDLA code)\n");
 	seq_printf(s, "backup_da=0x%llx/%zu dbg_da=0x%llx/%zu rv_dbg_da=0x%llx/%zu\n",
-		   (u64)mdla->backup_da, mdla->backup_size,
-		   (u64)mdla->dbg_da, mdla->dbg_size,
-		   (u64)mdla->rv_dbg_da, mdla->rv_dbg_size);
+		   (u64)backup_da, backup_size,
+		   (u64)dbg_da, dbg_size,
+		   (u64)rv_dbg_da, rv_dbg_size);
 	seq_printf(s, "timeout: %u ms last_cmd: %u busy: %llu ns\n",
 		   mdla->timeout_ms, mdla->last_cmd_id, mdla->last_busy_ns);
 	seq_printf(s, "mdw: ready=%s handshake=%s rv_version=%u dev_mask=0x%llx\n",
@@ -843,7 +1087,7 @@ static int mdla_load_cfg_file(struct device *dev, const char *name, void *buf,
 	return 0;
 }
 
-static void mtk_mdla_free_cfg(struct mtk_mdla_dev *mdla)
+static void __mtk_mdla_free_cfg(struct mtk_mdla_dev *mdla)
 {
 	if (mdla->cfg0)
 		dma_free_coherent(mdla->dev, MDLA_CFG0_SIZE, mdla->cfg0,
@@ -856,6 +1100,13 @@ static void mtk_mdla_free_cfg(struct mtk_mdla_dev *mdla)
 	mdla->cfg0_da = 0;
 	mdla->cfg1_da = 0;
 	mdla->cfg_valid = false;
+}
+
+static void mtk_mdla_free_cfg(struct mtk_mdla_dev *mdla)
+{
+	mutex_lock(&mdla->cfg_lock);
+	__mtk_mdla_free_cfg(mdla);
+	mutex_unlock(&mdla->cfg_lock);
 }
 
 static int mtk_mdla_parse_boot_method(struct mtk_mdla_dev *mdla)
@@ -905,20 +1156,39 @@ static int mtk_mdla_parse_boot_method(struct mtk_mdla_dev *mdla)
  */
 static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla)
 {
-	int ret;
+	bool need;
+	int ret = 0;
 
-	if (!mdla->cfg_wanted || mdla->cfg_valid)
+	/*
+	 * Do not take the APU state_lock inside cfg_lock: power-off waits for
+	 * power pins while holding state_lock. Check first, pin outside
+	 * cfg_lock, then re-check under cfg_lock so only one racer allocates.
+	 */
+	mutex_lock(&mdla->cfg_lock);
+	need = mdla->cfg_wanted && !mdla->cfg_valid;
+	mutex_unlock(&mdla->cfg_lock);
+	if (!need)
 		return 0;
-	if (!mdla->apu || !mtk_apu_is_powered(mdla->apu))
+	if (!mdla->apu)
 		return -ESHUTDOWN;
+	ret = mtk_apu_power_get(mdla->apu);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mdla->cfg_lock);
+	if (!mdla->cfg_wanted || mdla->cfg_valid) {
+		ret = 0;
+		goto out_unlock;
+	}
 
 	mdla->cfg0 = dma_alloc_coherent(mdla->dev, MDLA_CFG0_SIZE,
 					&mdla->cfg0_da, GFP_KERNEL);
 	mdla->cfg1 = dma_alloc_coherent(mdla->dev, MDLA_CFG1_SIZE,
 					&mdla->cfg1_da, GFP_KERNEL);
 	if (!mdla->cfg0 || !mdla->cfg1) {
-		mtk_mdla_free_cfg(mdla);
-		return -ENOMEM;
+		__mtk_mdla_free_cfg(mdla);
+		ret = -ENOMEM;
+		goto out_unlock;
 	}
 	memset(mdla->cfg0, 0, MDLA_CFG0_SIZE);
 	memset(mdla->cfg1, 0, MDLA_CFG1_SIZE);
@@ -936,8 +1206,9 @@ static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla)
 				 "boot-method=%s cfg files unavailable (%d); disabling BOOT/MAIN IPIs\n",
 				 mdla->boot_method, ret);
 			mdla->cfg_wanted = false;
-			mtk_mdla_free_cfg(mdla);
-			return 0;
+			__mtk_mdla_free_cfg(mdla);
+			ret = 0;
+			goto out_unlock;
 		}
 	} else {
 		dev_info(mdla->dev,
@@ -946,10 +1217,16 @@ static int mtk_mdla_alloc_cfg(struct mtk_mdla_dev *mdla)
 
 	if (mdla->cfg0_da && mdla->cfg1_da) {
 		mdla->cfg_valid = true;
-		return 0;
+		ret = 0;
+	} else {
+		__mtk_mdla_free_cfg(mdla);
+		ret = 0;
 	}
-	mtk_mdla_free_cfg(mdla);
-	return 0;
+
+out_unlock:
+	mutex_unlock(&mdla->cfg_lock);
+	mtk_apu_power_put(mdla->apu);
+	return ret;
 }
 
 static void mtk_mdla_init_debug_sizes(struct mtk_mdla_dev *mdla)
@@ -959,7 +1236,7 @@ static void mtk_mdla_init_debug_sizes(struct mtk_mdla_dev *mdla)
 	mdla->rv_dbg_size = MDLA_RV_DBG_SIZE;
 }
 
-static void mtk_mdla_free_debug_mem(struct mtk_mdla_dev *mdla)
+static void __mtk_mdla_free_debug_mem(struct mtk_mdla_dev *mdla)
 {
 	if (mdla->backup_mem) {
 		dma_free_coherent(mdla->dev, mdla->backup_size,
@@ -981,6 +1258,13 @@ static void mtk_mdla_free_debug_mem(struct mtk_mdla_dev *mdla)
 	}
 }
 
+static void mtk_mdla_free_debug_mem(struct mtk_mdla_dev *mdla)
+{
+	mutex_lock(&mdla->cfg_lock);
+	__mtk_mdla_free_debug_mem(mdla);
+	mutex_unlock(&mdla->cfg_lock);
+}
+
 /*
  * Allocate the MDLA debug/backup buffers only after the APU is powered on.
  * With iommus enabled, dma_alloc_coherent() maps these buffers through the
@@ -991,27 +1275,48 @@ static void mtk_mdla_free_debug_mem(struct mtk_mdla_dev *mdla)
  */
 static int mtk_mdla_alloc_debug_mem(struct mtk_mdla_dev *mdla)
 {
-	if (mdla->backup_mem && mdla->dbg_mem && mdla->rv_dbg_mem)
+	bool need;
+	int ret = 0;
+
+	mutex_lock(&mdla->cfg_lock);
+	need = !(mdla->backup_mem && mdla->dbg_mem && mdla->rv_dbg_mem);
+	mutex_unlock(&mdla->cfg_lock);
+	if (!need)
 		return 0;
-	if (!mdla->apu || !mtk_apu_is_powered(mdla->apu))
+	if (!mdla->apu)
 		return -ESHUTDOWN;
+	ret = mtk_apu_power_get(mdla->apu);
+	if (ret)
+		return ret;
+
+	mutex_lock(&mdla->cfg_lock);
+	if (mdla->backup_mem && mdla->dbg_mem && mdla->rv_dbg_mem) {
+		ret = 0;
+		goto out_unlock;
+	}
 	if (!mdla->backup_size)
 		mtk_mdla_init_debug_sizes(mdla);
 
 	mdla->backup_mem = dma_alloc_coherent(mdla->dev, mdla->backup_size,
-					      &mdla->backup_da, GFP_KERNEL);
+					       &mdla->backup_da, GFP_KERNEL);
 	mdla->dbg_mem = dma_alloc_coherent(mdla->dev, mdla->dbg_size,
 					   &mdla->dbg_da, GFP_KERNEL);
 	mdla->rv_dbg_mem = dma_alloc_coherent(mdla->dev, mdla->rv_dbg_size,
-					      &mdla->rv_dbg_da, GFP_KERNEL);
+					       &mdla->rv_dbg_da, GFP_KERNEL);
 	if (!mdla->backup_mem || !mdla->dbg_mem || !mdla->rv_dbg_mem) {
-		mtk_mdla_free_debug_mem(mdla);
-		return -ENOMEM;
+		__mtk_mdla_free_debug_mem(mdla);
+		ret = -ENOMEM;
+		goto out_unlock;
 	}
 	memset(mdla->backup_mem, 0, mdla->backup_size);
 	memset(mdla->dbg_mem, 0, mdla->dbg_size);
 	memset(mdla->rv_dbg_mem, 0, mdla->rv_dbg_size);
-	return 0;
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&mdla->cfg_lock);
+	mtk_apu_power_put(mdla->apu);
+	return ret;
 }
 
 static int mtk_mdla_probe(struct platform_device *pdev)
@@ -1022,45 +1327,57 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 	struct platform_device *apupdev;
 	int ret;
 
-	mdla = devm_kzalloc(dev, sizeof(*mdla), GFP_KERNEL);
+	mdla = kzalloc_obj(*mdla);
 	if (!mdla)
 		return -ENOMEM;
+	kref_init(&mdla->refs);
+	init_rwsem(&mdla->op_lock);
+	mutex_init(&mdla->cfg_lock);
 	mdla->dev = dev;
 	mdla->timeout_ms = MDLA_DEFAULT_TIMEOUT;
 	mutex_init(&mdla->ipi_lock);
 	spin_lock_init(&mdla->tx_lock);
 	init_completion(&mdla->tx_ack);
+	init_completion(&mdla->tx_drain);
 	INIT_DELAYED_WORK(&mdla->addr_work, mtk_mdla_addr_work);
 
 	if (of_property_read_u32(dev->of_node, "core-num", &mdla->core_num))
 		mdla->core_num = 1;
-	if (!mdla->core_num || mdla->core_num > 16)
-		return dev_err_probe(dev, -EINVAL, "invalid core-num\n");
+	if (!mdla->core_num || mdla->core_num > 16) {
+		ret = dev_err_probe(dev, -EINVAL, "invalid core-num\n");
+		goto err_free;
+	}
 	if (of_property_read_u32(dev->of_node, "version", &mdla->version))
 		mdla->version = 0x68780305;
 	mtk_mdla_init_debug_sizes(mdla);
 
 	np = of_parse_phandle(dev->of_node, "mediatek,apu", 0);
-	if (!np)
-		return dev_err_probe(dev, -EINVAL, "missing mediatek,apu\n");
+	if (!np) {
+		ret = dev_err_probe(dev, -EINVAL, "missing mediatek,apu\n");
+		goto err_free;
+	}
 	apupdev = of_find_device_by_node(np);
 	of_node_put(np);
-	if (!apupdev)
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "APU platform device not ready\n");
+	if (!apupdev) {
+		ret = dev_err_probe(dev, -EPROBE_DEFER,
+				    "APU platform device not ready\n");
+		goto err_free;
+	}
 	mdla->apu = platform_get_drvdata(apupdev);
 	if (!mdla->apu) {
 		put_device(&apupdev->dev);
-		return dev_err_probe(dev, -EPROBE_DEFER,
-				     "APU RV33 driver not bound\n");
+		ret = dev_err_probe(dev, -EPROBE_DEFER,
+				    "APU RV33 driver not bound\n");
+		goto err_free;
 	}
+	mtk_apu_get(mdla->apu);
 	/* Keep the reference obtained by of_find_device_by_node() until remove. */
 	mdla->apu_dev = &apupdev->dev;
 
 	ret = dma_set_mask_and_coherent(dev, MDLA_DMA_MASK);
 	if (ret) {
-		put_device(mdla->apu_dev);
-		return dev_err_probe(dev, ret, "failed to set 32-bit DMA mask\n");
+		ret = dev_err_probe(dev, ret, "failed to set 32-bit DMA mask\n");
+		goto err_free_cfg;
 	}
 
 	/* Only parse DT here; coherent cfg buffers need the APU powered. */
@@ -1082,7 +1399,9 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 				   &mdla->timeout_ms);
 	}
 
+	mutex_lock(&g_mdla_lock);
 	g_mdla = mdla;
+	mutex_unlock(&g_mdla_lock);
 	platform_set_drvdata(pdev, mdla);
 	dev_info(dev,
 		 "MDLA probed: version 0x%08x cores %u boot_method %s (mt6878 MDLA v3.5 / RV platform)\n",
@@ -1092,7 +1411,12 @@ static int mtk_mdla_probe(struct platform_device *pdev)
 err_free_cfg:
 	mtk_mdla_free_debug_mem(mdla);
 	mtk_mdla_free_cfg(mdla);
-	put_device(mdla->apu_dev);
+	if (mdla->apu)
+		mtk_apu_put(mdla->apu);
+	if (mdla->apu_dev)
+		put_device(mdla->apu_dev);
+err_free:
+	mtk_mdla_put(mdla);
 	return ret;
 }
 
@@ -1100,14 +1424,23 @@ static void mtk_mdla_remove(struct platform_device *pdev)
 {
 	struct mtk_mdla_dev *mdla = platform_get_drvdata(pdev);
 
+	down_write(&mdla->op_lock);
+	WRITE_ONCE(mdla->removed, true);
+	mutex_lock(&g_mdla_lock);
+	if (g_mdla == mdla)
+		g_mdla = NULL;
+	mutex_unlock(&g_mdla_lock);
 	cancel_delayed_work_sync(&mdla->addr_work);
 	debugfs_remove_recursive(mdla->dbg_root);
 	misc_deregister(&mdla->misc);
 	mtk_mdla_free_debug_mem(mdla);
 	mtk_mdla_free_cfg(mdla);
+	if (mdla->apu)
+		mtk_apu_put(mdla->apu);
 	if (mdla->apu_dev)
 		put_device(mdla->apu_dev);
-	g_mdla = NULL;
+	up_write(&mdla->op_lock);
+	mtk_mdla_put(mdla);
 }
 
 static const struct of_device_id mtk_mdla_of_match[] = {
@@ -1130,14 +1463,21 @@ static struct platform_driver mtk_mdla_platform_driver = {
 
 int mtk_mdla_get_info(u32 *version, u32 *core_num, bool *rpmsg_ready)
 {
-	if (!g_mdla)
+	struct mtk_mdla_dev *mdla;
+
+	mutex_lock(&g_mdla_lock);
+	mdla = g_mdla;
+	if (!mdla) {
+		mutex_unlock(&g_mdla_lock);
 		return -ENODEV;
+	}
 	if (version)
-		*version = g_mdla->version;
+		*version = mdla->version;
 	if (core_num)
-		*core_num = g_mdla->core_num;
+		*core_num = mdla->core_num;
 	if (rpmsg_ready)
-		*rpmsg_ready = !!g_mdla->tx_rpdev;
+		*rpmsg_ready = !!READ_ONCE(mdla->tx_rpdev);
+	mutex_unlock(&g_mdla_lock);
 	return 0;
 }
 

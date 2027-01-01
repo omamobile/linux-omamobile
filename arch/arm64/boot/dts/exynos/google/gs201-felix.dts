@@ -13,6 +13,7 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include "gs201.dtsi"
 
 / {
@@ -520,6 +521,35 @@
 					reg = <0x0 0x4>;
 				};
 			};
+		};
+	};
+};
+
+/*
+ * Rear flash LED: TI LM3644 at 0x63 on PERIC0 USI8 (Google's I2C bus 8,
+ * shared with the NFC controller and the camera PMIC), HWEN on gpp8-2, from
+ * Google's gs201-felix-camera.dtsi. Torch only, at the Pixel 7 Pro's
+ * bring-up cap.
+ */
+&usi8 {
+	samsung,mode = <USI_MODE_I2C>;
+	status = "disabled";
+};
+
+&hsi2c_8 {
+	clock-frequency = <400000>;
+	status = "disabled";
+
+	led-controller@63 {
+		compatible = "ti,lm3644";
+		reg = <0x63>;
+		enable-gpios = <&gpp8 2 GPIO_ACTIVE_HIGH>;
+
+		led {
+			function = LED_FUNCTION_TORCH;
+			color = <LED_COLOR_ID_WHITE>;
+			led-sources = <1 2>;
+			led-max-microamp = <50000>;
 		};
 	};
 };

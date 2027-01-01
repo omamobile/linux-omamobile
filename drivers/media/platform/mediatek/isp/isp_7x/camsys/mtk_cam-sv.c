@@ -663,26 +663,50 @@ err_pm:
 err_pipeline:
 	video_device_pipeline_stop(&sv->vdev);
 err_return:
+	sv->seninf = NULL;
 	camsv_return_all(sv, VB2_BUF_STATE_QUEUED);
 	return ret;
 }
 
-static void camsv_stop_streaming(struct vb2_queue *vq)
+/*
+ * Tear down the active stream. The caller holds sv->lock, serializing this
+ * against vb2 stop_streaming, remove and the async notifier unbind path.
+ * The seninf subdev is not called when the notifier is being unbound: the
+ * seninf driver is going away and has already stopped its own stream.
+ */
+static void camsv_teardown_stream(struct mtk_camsv *sv, bool notify_seninf,
+				  bool sync_pm)
 {
-	struct mtk_camsv *sv = vb2_get_drv_priv(vq);
+	struct v4l2_subdev *seninf = sv->seninf;
 
-	v4l2_subdev_call(sv->seninf, video, s_stream, 0);
-	mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_RAW0, 0xff);
+	if (!sv->streaming)
+		return;
+
+	if (notify_seninf && seninf) {
+		v4l2_subdev_call(seninf, video, s_stream, 0);
+		mtk_cam_seninf_set_camtg(seninf, PAD_SRC_RAW0, 0xff);
+	}
 
 	spin_lock_irq(&sv->buf_lock);
 	sv->streaming = false;
 	spin_unlock_irq(&sv->buf_lock);
 
 	camsv_hw_stop(sv);
-	pm_runtime_put(sv->dev);
+	if (sync_pm)
+		pm_runtime_put_sync(sv->dev);
+	else
+		pm_runtime_put(sv->dev);
 	video_device_pipeline_stop(&sv->vdev);
 
 	camsv_return_all(sv, VB2_BUF_STATE_ERROR);
+	sv->seninf = NULL;
+}
+
+static void camsv_stop_streaming(struct vb2_queue *vq)
+{
+	struct mtk_camsv *sv = vb2_get_drv_priv(vq);
+
+	camsv_teardown_stream(sv, true, false);
 }
 
 static const struct vb2_ops camsv_vb2_ops = {
@@ -900,6 +924,23 @@ static int camsv_notifier_bound(struct v4l2_async_notifier *notifier,
 				     &sv->vdev.entity, 0, flags);
 }
 
+static void camsv_notifier_unbind(struct v4l2_async_notifier *notifier,
+				  struct v4l2_subdev *sd,
+				  struct v4l2_async_connection *asc)
+{
+	struct mtk_camsv *sv = container_of(notifier, struct mtk_camsv,
+					    notifier);
+
+	/* the active source may disappear while userspace is streaming */
+	mutex_lock(&sv->lock);
+	if (sv->streaming && sv->seninf == sd)
+		camsv_teardown_stream(sv, false, true);
+	mutex_unlock(&sv->lock);
+
+	if (sv->num_sources)
+		sv->num_sources--;
+}
+
 static int camsv_notifier_complete(struct v4l2_async_notifier *notifier)
 {
 	struct mtk_camsv *sv = container_of(notifier, struct mtk_camsv,
@@ -915,6 +956,7 @@ static int camsv_notifier_complete(struct v4l2_async_notifier *notifier)
 
 static const struct v4l2_async_notifier_operations camsv_notifier_ops = {
 	.bound = camsv_notifier_bound,
+	.unbind = camsv_notifier_unbind,
 	.complete = camsv_notifier_complete,
 };
 
@@ -1133,24 +1175,20 @@ static void camsv_remove(struct platform_device *pdev)
 {
 	struct mtk_camsv *sv = platform_get_drvdata(pdev);
 
-	if (sv->streaming) {
-		if (sv->seninf) {
-			v4l2_subdev_call(sv->seninf, video, s_stream, 0);
-			mtk_cam_seninf_set_camtg(sv->seninf, PAD_SRC_RAW0, 0xff);
-		}
-		spin_lock_irq(&sv->buf_lock);
-		sv->streaming = false;
-		spin_unlock_irq(&sv->buf_lock);
-		camsv_hw_stop(sv);
-		camsv_return_all(sv, VB2_BUF_STATE_ERROR);
-		pm_runtime_put_sync(sv->dev);
-		video_device_pipeline_stop(&sv->vdev);
-	}
+	/*
+	 * Stop the stream under sv->lock, then unregister the video node while
+	 * still holding it so no STREAMON can slip in. Existing file
+	 * descriptors are serialized by sv->lock, and
+	 * camsv_teardown_stream() is idempotent for a later STREAMOFF/release.
+	 */
+	mutex_lock(&sv->lock);
+	camsv_teardown_stream(sv, true, true);
+	video_unregister_device(&sv->vdev);
+	mutex_unlock(&sv->lock);
 
 	media_device_unregister(&sv->mdev);
 	v4l2_async_nf_unregister(&sv->notifier);
 	v4l2_async_nf_cleanup(&sv->notifier);
-	video_unregister_device(&sv->vdev);
 	media_entity_cleanup(&sv->vdev.entity);
 	v4l2_device_unregister(&sv->v4l2_dev);
 	media_device_cleanup(&sv->mdev);

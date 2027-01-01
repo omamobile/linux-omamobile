@@ -80,8 +80,14 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
 
   port:
-    $ref: /schemas/graph.yaml#/properties/port
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    unevaluatedProperties: false
     description: CSI port graph link to the attached camera sensor.
+
+    properties:
+      endpoint:
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
 
   nvmem-cells:
     maxItems: 1
@@ -116,7 +122,13 @@ patternProperties:
         $ref: /schemas/types.yaml#/definitions/uint32
 
       port:
-        $ref: /schemas/graph.yaml#/properties/port
+        $ref: /schemas/graph.yaml#/$defs/port-base
+        unevaluatedProperties: false
+
+        properties:
+          endpoint:
+            $ref: /schemas/media/video-interfaces.yaml#
+            unevaluatedProperties: false
 
     required:
       - compatible

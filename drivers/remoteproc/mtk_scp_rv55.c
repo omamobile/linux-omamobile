@@ -218,6 +218,15 @@
 #define SCP_CTRL_RETRIES		3
 #define SCP_CTRL_BACKOFF_MS		1000
 
+/*
+ * Bounded control budget for system suspend/resume: a dead or still-sleeping
+ * SCP must not stretch PM into multi-second stalls, so stop/start commands get
+ * one short attempt instead of the normal 3x200 ms retry policy.
+ */
+#define SCP_PM_STOP_TIMEOUT_MS		50
+#define SCP_PM_START_TIMEOUT_MS		100
+#define SCP_PM_RETRIES			1
+
 /* sensor_comm ctrl header: 5 CRC'd bytes, payload (if any) follows at offset 8 */
 struct scp_sensor_ctrl {
 	u8 sequence;
@@ -408,6 +417,8 @@ struct mt6878_scp {
 	u8 ctrl_expect_cmd;
 	bool ctrl_ack_valid;
 	s8 ack_ret;
+	unsigned int ctrl_timeout_ms;
+	unsigned int ctrl_retries;
 	u32 notify_wp;
 	void __iomem *list_ring;
 	void __iomem *data_ring;
@@ -456,6 +467,7 @@ struct scp_sensor {
 	bool valid;
 	struct mutex en_lock;		/* guards users/enable transitions */
 	unsigned int users;		/* on-demand enable refcount */
+	bool started;			/* sensor hardware currently enabled */
 	bool ev_on;			/* event delivery armed (event sensors) */
 	bool present;			/* listed by the SCP sensor inventory */
 };
@@ -998,10 +1010,20 @@ static int scp_awake_unlock(struct mt6878_scp *scp)
 	return scp_awake_ring(scp, SCP_AWAKE_UNLOCK);
 }
 
+static void scp_ctrl_budget(struct mt6878_scp *scp, unsigned int timeout_ms,
+			    unsigned int retries)
+{
+	mutex_lock(&scp->ctrl_lock);
+	scp->ctrl_timeout_ms = timeout_ms;
+	scp->ctrl_retries = retries;
+	mutex_unlock(&scp->ctrl_lock);
+}
+
 static int scp_ctrl_send(struct mt6878_scp *scp, struct scp_sensor_ctrl *c,
 			 size_t len)
 {
 	int ret = -ETIMEDOUT;
+	unsigned int retries, timeout_ms;
 	int try;
 
 	/*
@@ -1012,7 +1034,9 @@ static int scp_ctrl_send(struct mt6878_scp *scp, struct scp_sensor_ctrl *c,
 	 * (CRC, sequence, type, command) and retry a few times on loss.
 	 */
 	mutex_lock(&scp->ctrl_lock);
-	for (try = 0; try < SCP_CTRL_RETRIES; try++) {
+	retries = scp->ctrl_retries ?: SCP_CTRL_RETRIES;
+	timeout_ms = scp->ctrl_timeout_ms ?: SCP_REPLY_TIMEOUT_MS;
+	for (try = 0; try < retries; try++) {
 		u8 seq = scp->seq++;
 		int awake;
 
@@ -1028,15 +1052,15 @@ static int scp_ctrl_send(struct mt6878_scp *scp, struct scp_sensor_ctrl *c,
 		if (awake && awake != -ENODEV) {
 			ret = awake;
 			dev_warn_ratelimited(scp->dev,
-					     "SCP awake lock failed (%d), ctrl cmd %u try %d/%d\n",
+					     "SCP awake lock failed (%d), ctrl cmd %u try %d/%u\n",
 					     awake, c->command, try + 1,
-					     SCP_CTRL_RETRIES);
+					     retries);
 			continue;
 		}
 		scp_mbox_send(&scp->mbox[SCP_SENSOR_MBOX],
 			      SCP_SENSOR_CTRL_OUT_BIT, c, len);
 		if (!wait_for_completion_timeout(&scp->ctrl_ack,
-						 msecs_to_jiffies(SCP_REPLY_TIMEOUT_MS))) {
+						 msecs_to_jiffies(timeout_ms))) {
 			awake = scp_awake_unlock(scp);
 			if (awake && awake != -ENODEV)
 				dev_warn_ratelimited(scp->dev,
@@ -1044,9 +1068,9 @@ static int scp_ctrl_send(struct mt6878_scp *scp, struct scp_sensor_ctrl *c,
 						     awake);
 			ret = -ETIMEDOUT;
 			dev_warn_ratelimited(scp->dev,
-					     "ctrl cmd %u type %u: no ack (try %d/%d)\n",
+					     "ctrl cmd %u type %u: no ack (try %d/%u)\n",
 					     c->command, c->sensor_type,
-					     try + 1, SCP_CTRL_RETRIES);
+					     try + 1, retries);
 			continue;
 		}
 		awake = scp_awake_unlock(scp);
@@ -1254,7 +1278,8 @@ static int scp_send_timesync(struct mt6878_scp *scp)
 static int scp_query_sensor_list(struct mt6878_scp *scp)
 {
 	struct scp_sensor *s;
-	u32 wp, rp;
+	u32 list_size = scp->shm_table[2].size;
+	u32 wp, rp, max_wp;
 	int count = 0, try;
 
 	for (try = 0; try < 3; try++) {
@@ -1282,10 +1307,17 @@ static int scp_query_sensor_list(struct mt6878_scp *scp)
 	if (try == 3)
 		return -ETIMEDOUT;
 
+	if (list_size < SCP_SHM_HDR_SIZE + SCP_SHM_LIST_ITEM)
+		return -EINVAL;
+	max_wp = round_down(list_size - SCP_SHM_HDR_SIZE, SCP_SHM_LIST_ITEM);
 	wp = scp->notify_wp;
-	for (rp = 0; rp + SCP_SHM_LIST_ITEM <= wp &&
-	     SCP_SHM_HDR_SIZE + rp + SCP_SHM_LIST_ITEM <= SCP_SHM_LIST_SIZE;
-	     rp += SCP_SHM_LIST_ITEM) {
+	if (wp > max_wp) {
+		dev_warn(scp->dev,
+			 "sensor list wp %u exceeds ring capacity %u; clamping\n",
+			 wp, max_wp);
+		wp = max_wp;
+	}
+	for (rp = 0; rp + SCP_SHM_LIST_ITEM <= wp; rp += SCP_SHM_LIST_ITEM) {
 		struct scp_sensor_info rec;
 
 		memcpy_fromio(&rec, scp->list_ring + SCP_SHM_HDR_SIZE + rp,
@@ -1482,6 +1514,7 @@ static int scp_sensor_start(struct scp_sensor *s)
 		if (ret)
 			goto err_raw;
 	}
+	s->started = true;
 	return 0;
 
 err_raw:
@@ -1497,18 +1530,29 @@ err_disable:
 
 static void scp_sensor_stop(struct scp_sensor *s)
 {
+	struct mt6878_scp *scp = s->scp;
+	bool backoff = time_before(jiffies, READ_ONCE(scp->fail_until));
 	unsigned long flags;
 
+	/*
+	 * Skip awaited cleanup commands while the ctrl backoff is active: they
+	 * would just burn the short PM budget retrying an unresponsive SCP.
+	 * The fire-and-forget disable below still stops the stream if the SCP
+	 * wakes up.
+	 */
 	/* leave raw mode before the sensor itself is disabled */
-	if (s->desc->raw)
-		scp_sensor_rawdata(s->scp, s->desc->type, false);
+	if (s->desc->raw && !backoff) {
+		if (scp_sensor_rawdata(scp, s->desc->type, false))
+			backoff = true;
+	}
 	/* stop a fused sensor's pipeline first; DISABLE alone won't */
-	if (s->desc->fusion)
-		scp_sensor_config(s->scp, s->desc->type, 0, 0);
-	scp_sensor_disable(s->scp, s->desc->type);
+	if (s->desc->fusion && !backoff)
+		scp_sensor_config(scp, s->desc->type, 0, 0);
+	scp_sensor_disable(scp, s->desc->type);
 	spin_lock_irqsave(&s->lock, flags);
 	s->valid = false;	/* cached sample is stale once stopped */
 	spin_unlock_irqrestore(&s->lock, flags);
+	s->started = false;
 }
 
 static int scp_sensor_get(struct scp_sensor *s)
@@ -1516,7 +1560,7 @@ static int scp_sensor_get(struct scp_sensor *s)
 	int ret = 0;
 
 	mutex_lock(&s->en_lock);
-	if (s->users == 0)
+	if (!s->started)
 		ret = scp_sensor_start(s);
 	if (!ret)
 		s->users++;
@@ -1527,7 +1571,7 @@ static int scp_sensor_get(struct scp_sensor *s)
 static void scp_sensor_put(struct scp_sensor *s)
 {
 	mutex_lock(&s->en_lock);
-	if (!WARN_ON(s->users == 0) && --s->users == 0)
+	if (!WARN_ON(s->users == 0) && --s->users == 0 && s->started)
 		scp_sensor_stop(s);
 	mutex_unlock(&s->en_lock);
 }
@@ -1557,18 +1601,32 @@ static const struct iio_buffer_setup_ops scp_buffer_ops = {
 static void scp_drain_data_work(struct work_struct *work)
 {
 	struct mt6878_scp *scp = container_of(work, struct mt6878_scp, drain);
-	u32 bufsz, wp, rp;
+	u32 region_size = scp->shm_table[0].size;
+	u32 bufsz, wp, rp, max_bufsz, max_items, items = 0;
 
 	if (!scp->data_ring)
 		return;
+	if (region_size < SCP_SHM_HDR_SIZE + SCP_SHM_DATA_ITEM)
+		return;
+	max_bufsz = round_down(region_size - SCP_SHM_HDR_SIZE,
+			       SCP_SHM_DATA_ITEM);
+	max_items = max_bufsz / SCP_SHM_DATA_ITEM;
 	bufsz = readl(scp->data_ring + 8);
 	wp = scp->data_wp;
 	rp = readl(scp->data_ring + 0);
 
-	if (!bufsz || bufsz < SCP_SHM_HDR_SIZE || wp >= bufsz || rp >= bufsz)
+	if (!bufsz || bufsz > max_bufsz ||
+	    bufsz % SCP_SHM_DATA_ITEM ||
+	    wp >= bufsz || rp >= bufsz ||
+	    wp % SCP_SHM_DATA_ITEM || rp % SCP_SHM_DATA_ITEM ||
+	    rp + SCP_SHM_DATA_ITEM > bufsz) {
+		dev_warn_ratelimited(scp->dev,
+				     "malformed DATA ring state rp=%u wp=%u bufsz=%u\n",
+				     rp, wp, bufsz);
 		return;
+	}
 
-	while (rp != wp) {
+	while (rp != wp && items < max_items) {
 		struct scp_sensor_data rec;
 		struct scp_sensor *s;
 		unsigned long flags;
@@ -1578,6 +1636,7 @@ static void scp_drain_data_work(struct work_struct *work)
 		memcpy_fromio(&rec, scp->data_ring + SCP_SHM_HDR_SIZE + rp,
 			      sizeof(rec));
 		rp = (rp + SCP_SHM_DATA_ITEM) % bufsz;
+		items++;
 
 		/* route the record to its sensor by type (ignore unknown) */
 		s = scp_find_sensor(scp, rec.sensor_type);
@@ -1650,6 +1709,13 @@ static void scp_drain_data_work(struct work_struct *work)
 			iio_push_to_buffers_with_timestamp(s->indio, &sample,
 							   rec.timestamp);
 		}
+	}
+
+	if (rp != wp) {
+		dev_warn_ratelimited(scp->dev,
+				     "DATA ring drain stopped early rp=%u wp=%u\n",
+				     rp, wp);
+		return;
 	}
 
 	/* publish the advanced read pointer so the SCP can reuse the space */
@@ -1885,7 +1951,13 @@ static int mt6878_scp_request_mbox(struct platform_device *pdev,
 		irq = platform_get_irq_byname(pdev, name);
 		if (irq < 0)
 			return irq;
-		ret = devm_request_irq(dev, irq, scp_mbox_isr, 0,
+		/*
+		 * Keep the handler disabled until probe has released the SCP
+		 * from reset; otherwise a stale READY/NOTIFY status could run
+		 * sensorhub bring-up before the core is reset. Probe enables
+		 * the IRQ right after the release SMC.
+		 */
+		ret = devm_request_irq(dev, irq, scp_mbox_isr, IRQF_NO_AUTOEN,
 				       dev_name(dev), &scp->mbox[i]);
 		if (ret)
 			return dev_err_probe(dev, ret, "request %s irq\n", name);
@@ -1910,6 +1982,8 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 	atomic_set(&scp->ready, 0);
 	atomic_set(&scp->sensor_ready, 0);
 	mutex_init(&scp->ctrl_lock);
+	scp->ctrl_timeout_ms = SCP_REPLY_TIMEOUT_MS;
+	scp->ctrl_retries = SCP_CTRL_RETRIES;
 	init_completion(&scp->ctrl_ack);
 	init_completion(&scp->notify_reply);
 	INIT_WORK(&scp->sensor_init, scp_sensor_init_work);
@@ -1970,10 +2044,6 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 		return -ENODEV;
 	}
 
-	ret = mt6878_scp_request_mbox(pdev, scp);
-	if (ret)
-		return ret;
-
 	/*
 	 * Expose each physical sensor as its own IIO device with a kfifo capture
 	 * buffer. They are registered up front; the *_raw attributes return -EAGAIN
@@ -2027,6 +2097,16 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 	}
 
 	/*
+	 * Map the mailboxes and request the sensorhub IRQ only after the sensor
+	 * table and IIO devices are initialized, so an early/stale interrupt
+	 * cannot reach sensor lookup or bring-up state that does not exist yet.
+	 * The handler stays disabled until the reset-release SMC has run.
+	 */
+	ret = mt6878_scp_request_mbox(pdev, scp);
+	if (ret)
+		return ret;
+
+	/*
 	 * Release the RV55 from reset. Firmware and the region-info descriptor
 	 * were placed by the bootloader; the resident TF-A programs the
 	 * DRAM-reserve GPRs (these are secure-only) and deasserts core0. The SCP
@@ -2039,6 +2119,9 @@ static int mt6878_scp_probe(struct platform_device *pdev)
 	dev_info(dev, "reset-release SMC returned %#lx\n", res.a0);
 	if (res.a0)
 		dev_warn(dev, "reset-release SMC reported error %#lx\n", res.a0);
+
+	/* Now that the SCP is out of reset, start accepting sensorhub IRQs. */
+	enable_irq(scp->mbox[SCP_SENSOR_MBOX].irq);
 
 	schedule_delayed_work(&scp->report,
 			      msecs_to_jiffies(SCP_READY_TIMEOUT_MS));
@@ -2068,7 +2151,8 @@ static void mt6878_scp_remove(struct platform_device *pdev)
 
 		mutex_lock(&s->en_lock);
 		if (s->users) {
-			scp_sensor_stop(s);
+			if (s->started)
+				scp_sensor_stop(s);
 			s->users = 0;
 		}
 		mutex_unlock(&s->en_lock);
@@ -2106,15 +2190,23 @@ static int mt6878_scp_suspend(struct device *dev)
 	if (!READ_ONCE(scp->hub_ready))
 		return 0;
 
+	/*
+	 * This runs after userspace is frozen and before the system enters
+	 * s2idle. Use the bounded single-attempt PM control budget so an
+	 * unresponsive sensor hub cannot turn suspend into a multi-second stall;
+	 * sensors are stopped on a best-effort basis and restarted on resume.
+	 */
+	scp_ctrl_budget(scp, SCP_PM_STOP_TIMEOUT_MS, SCP_PM_RETRIES);
 	for (i = 0; i < SCP_NR_SENSORS; i++) {
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users)
+		if (s->users && s->started)
 			scp_sensor_stop(s);
 		mutex_unlock(&s->en_lock);
 	}
 	flush_work(&scp->drain);
+	scp_ctrl_budget(scp, SCP_REPLY_TIMEOUT_MS, SCP_CTRL_RETRIES);
 	return 0;
 }
 
@@ -2126,18 +2218,30 @@ static int mt6878_scp_resume(struct device *dev)
 	if (!READ_ONCE(scp->hub_ready))
 		return 0;
 
+	/*
+	 * Restart attempts must not be skipped just because a ctrl timeout
+	 * happened before suspend; the bounded PM budget still caps the damage
+	 * if the SCP remains unresponsive (the first failure re-arms the
+	 * backoff for the remaining sensors). A sensor whose restart fails
+	 * stays logically wanted (users > 0) but not started, so the next
+	 * scp_sensor_get() retries it instead of wedging the stream.
+	 */
+	scp_ctrl_budget(scp, SCP_PM_START_TIMEOUT_MS, SCP_PM_RETRIES);
+	WRITE_ONCE(scp->fail_until, 0);
 	for (i = 0; i < SCP_NR_SENSORS; i++) {
 		struct scp_sensor *s = &scp->sensors[i];
 
 		mutex_lock(&s->en_lock);
-		if (s->users) {
+		if (s->users && !s->started) {
 			ret = scp_sensor_start(s);
 			if (ret)
-				dev_warn(dev, "cannot restart %s: %d\n",
-					 s->desc->name, ret);
+				dev_warn_ratelimited(dev,
+						     "cannot restart %s: %d\n",
+						     s->desc->name, ret);
 		}
 		mutex_unlock(&s->en_lock);
 	}
+	scp_ctrl_budget(scp, SCP_REPLY_TIMEOUT_MS, SCP_CTRL_RETRIES);
 	return 0;
 }
 

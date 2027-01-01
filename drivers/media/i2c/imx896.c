@@ -220,6 +220,7 @@ struct imx896 {
 	bool vflip;			/* read the array out bottom to top */
 	u32 max_line_mbps;		/* receiver's line throughput, MB/s; 0: none */
 	struct device *lens;		/* lens-focus device powered while streaming */
+	bool streaming;			/* enable_streams() holds a runtime-PM ref */
 
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *link_freq;
@@ -1020,6 +1021,7 @@ static int imx896_enable_streams(struct v4l2_subdev *sd,
 		return ret;
 	}
 
+	s->streaming = true;
 	return 0;
 }
 
@@ -1033,6 +1035,7 @@ static int imx896_disable_streams(struct v4l2_subdev *sd,
 	cci_read(s->regmap, IMX896_REG_FRAME_COUNT, &fc, NULL);
 	dev_info(s->dev, "stopping: frame_count %llu\n", fc);
 	cci_write(s->regmap, IMX896_REG_MODE_SELECT, IMX896_MODE_STANDBY, NULL);
+	s->streaming = false;
 	imx896_lens_put(s);
 	pm_runtime_put(s->dev);
 
@@ -1341,6 +1344,11 @@ static void imx896_remove(struct i2c_client *client)
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
 	v4l2_ctrl_handler_free(&s->ctrls);
+	imx896_lens_put(s);
+	if (s->streaming) {
+		s->streaming = false;
+		pm_runtime_put_sync(s->dev);
+	}
 	pm_runtime_disable(s->dev);
 	if (!pm_runtime_status_suspended(s->dev))
 		imx896_power_off(s->dev);

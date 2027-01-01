@@ -4,12 +4,12 @@
  *
  * Same GS201 silicon as the Pixel 7 Pro. This board file brings up USB,
  * the cover framebuffer the bootloader is already scanning, UFS, the
- * GPU, the volume keys, the hinge hall sensor, the cover touch rails,
- * and the cover touch controller. The controller stays disabled until
- * a bring-up overlay enables it. The inner panel is reserved and
- * described as a second simple framebuffer, which gs-decon takes over
- * with brightness and screen off. The cover panel and the inner touch
- * controller are not described.
+ * GPU, the volume keys, the hinge hall sensor, and both touch
+ * controllers with their rails. The touch controllers stay disabled
+ * until a bring-up overlay enables them. The inner panel is reserved
+ * and described as a second simple framebuffer, which gs-decon takes
+ * over with brightness and screen off. The cover panel is not
+ * described.
  */
 
 /dts-v1/;
@@ -203,7 +203,7 @@
 &dsi0 {
 	status = "okay";
 
-	panel@0 {
+	inner_panel: panel@0 {
 		compatible = "samsung,ana6707-f10";
 		reg = <0>;
 		/* high = running; the bootloader leaves it high */
@@ -262,8 +262,7 @@
 	/*
 	 * Main PMIC, cover touch rails only. LDO25M is L25M_OUTER_TS_DVDD,
 	 * fixed at 1.8 V, and LDO26M is L26M_OUTER_TS_AVDD, fixed at 3.3 V.
-	 * The cover touch controller is their only stock consumer. The
-	 * sub-PMIC is not described.
+	 * The cover touch controller is their only stock consumer.
 	 */
 	s2mpg12: pmic-1 {
 		compatible = "samsung,s2mpg12-pmic";
@@ -288,15 +287,28 @@
 	};
 
 	/*
-	 * Sub-PMIC, no rails. Its in-band interrupts reach the main PMIC's
-	 * line, and on this phone one is left pending at boot: enable it
-	 * with the main PMIC so its driver masks them.
+	 * Sub-PMIC, inner touch rails only. Its in-band interrupts reach the
+	 * main PMIC's line, and on this phone one is left pending at boot:
+	 * enable it with the main PMIC so its driver masks them. LDO22S is
+	 * L22S_INNER_TS_DVDD, fixed at 1.8 V, and LDO6S is L6S_INNER_TS_AVDD,
+	 * fixed at 3.3 V.
 	 */
 	s2mpg13: pmic-2 {
 		compatible = "samsung,s2mpg13-pmic";
 		status = "disabled";
 
 		regulators {
+			ldo6s: ldo6s {
+				regulator-name = "avdd-inner-ts";
+				regulator-min-microvolt = <3300000>;
+				regulator-max-microvolt = <3300000>;
+			};
+
+			ldo22s: ldo22s {
+				regulator-name = "vdd-inner-ts";
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
 		};
 	};
 };
@@ -344,7 +356,7 @@
  * PERIC0 stay disabled in the SoC file. The touchscreen node stays
  * disabled here. A bring-up overlay enables that path and the main
  * PMIC, and the driver switches LDO25M and LDO26M. There is no
- * regulator-always-on. The inner touch controller is not described.
+ * regulator-always-on.
  */
 &usi6 {
 	samsung,mode = <USI_MODE_SPI>;
@@ -370,6 +382,45 @@
 		touchscreen-size-y = <2092>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cover_ts_irq &cover_ts_reset>;
+		status = "disabled";
+
+		controller-data {
+			samsung,spi-feedback-delay = <1>;
+		};
+	};
+};
+
+/*
+ * Inner touch: ST FST2 on USI0 SPI, on the Pixel 7 Pro touchscreen's bus
+ * and pins. It reports the panel's height on X and its width on Y, right
+ * to left, hence the swap and the inverted Y. Disabled like the cover's,
+ * and its rails are the sub-PMIC's.
+ */
+&usi0 {
+	samsung,mode = <USI_MODE_SPI>;
+};
+
+&spi_0 {
+	pinctrl-0 = <&spi0_bus &spi0_miso &spi0_cs_gpio>;
+	cs-gpios = <&gpp20 3 GPIO_ACTIVE_LOW>;
+	num-cs = <1>;
+
+	inner_touch: touchscreen@0 {
+		compatible = "st,fst2";
+		reg = <0>;
+		spi-max-frequency = <10000000>;
+		interrupt-parent = <&gpa7>;
+		interrupts = <0 IRQ_TYPE_LEVEL_LOW>;
+		vdd-supply = <&ldo22s>;
+		avdd-supply = <&ldo6s>;
+		reset-gpios = <&gpp23 2 GPIO_ACTIVE_LOW>;
+		panel = <&inner_panel>;
+		touchscreen-size-x = <2208>;
+		touchscreen-size-y = <1840>;
+		touchscreen-inverted-y;
+		touchscreen-swapped-x-y;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ts_irq &ts_reset>;
 		status = "disabled";
 
 		controller-data {

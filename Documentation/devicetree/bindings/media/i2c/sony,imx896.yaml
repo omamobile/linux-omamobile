@@ -64,13 +64,19 @@ properties:
       absent or missing, the driver uses its built-in GPL-2.0 register tables.
 
   sony,power-delays-us:
-    description:
-      Power sequence delays in microseconds.
+    description: |
+      Power sequence delays in microseconds, in order: wait after the last
+      supply, wait after the clock starts, wait after reset is released,
+      wait before streaming.
     items:
-      - description: wait after the last supply
-      - description: wait after the clock starts
-      - description: wait after reset is released
-      - description: wait before streaming
+      - $ref: /schemas/types.yaml#/definitions/uint32
+        description: wait after the last supply
+      - $ref: /schemas/types.yaml#/definitions/uint32
+        description: wait after the clock starts
+      - $ref: /schemas/types.yaml#/definitions/uint32
+        description: wait after reset is released
+      - $ref: /schemas/types.yaml#/definitions/uint32
+        description: wait before streaming
 
   sony,vertical-flip:
     type: boolean

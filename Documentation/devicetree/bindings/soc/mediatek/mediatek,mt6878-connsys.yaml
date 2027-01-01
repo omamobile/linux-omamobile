@@ -17,6 +17,20 @@ description:
   it. The firmware is staged into the reserved connsys EMI region by the
   bootloader.
 
+allOf:
+  - anyOf:
+      - required:
+          - memory-region
+      - required:
+          - emi-addr
+          - emi-size
+  - if:
+      required:
+        - emi-addr
+    then:
+      required:
+        - emi-size
+
 properties:
   compatible:
     enum:
@@ -37,17 +51,22 @@ properties:
     maxItems: 1
     description:
       Reserved EMI region the bootloader stages the firmware into. Optional
-      when the bootloader patches emi-addr instead (stock-LK boot path).
+      when the bootloader patches emi-addr/emi-size instead (stock-LK boot
+      path). At least one of memory-region or emi-addr/emi-size is required.
 
   emi-addr:
     $ref: /schemas/types.yaml#/definitions/uint64
     description:
       Physical base of the connsys EMI mblock. The stock bootloader allocates
       the mblock at runtime and patches this 64-bit property before boot.
+      emi-size is required with emi-addr.
 
   emi-size:
     $ref: /schemas/types.yaml#/definitions/uint32
-    description: Total connsys EMI size read by the stock bootloader.
+    minimum: 1
+    description:
+      Total connsys EMI size read by the stock bootloader. Required with
+      emi-addr; non-zero.
 
   ro-emi-size:
     $ref: /schemas/types.yaml#/definitions/uint32

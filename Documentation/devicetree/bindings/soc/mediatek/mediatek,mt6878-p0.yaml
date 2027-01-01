@@ -12,7 +12,7 @@ maintainers:
 description: |
   Stock MT6878 bootloader/DTBO ABI nodes consumed by Motorola LK or by
   legacy MediaTek firmware before the corresponding mainline drivers bind.
-  They are placeholders matching the live-validated factory DTB layout; the
+  They are placeholders matching the factory DTB layout; the
   memory tables and magic values are interpreted by LK or vendor firmware,
   not by upstream Linux drivers. The /soc emi and soc-dbg nodes stay disabled
   in the mainline board DTS; the root dbg-error-flag node has no mainline
@@ -120,6 +120,9 @@ additionalProperties: false
 examples:
   - |
     / {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
         dbg-error-flag {
             compatible = "mediatek,dbg-error-flag";
             mediatek,error-flag = <0x4f>;

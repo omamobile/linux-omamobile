@@ -5,11 +5,11 @@
  * Same GS201 silicon as the Pixel 7 Pro. This board file brings up USB,
  * the cover framebuffer the bootloader is already scanning, UFS, the
  * GPU, the volume keys, the hinge hall sensor, and both touch
- * controllers with their rails. The touch controllers stay disabled
- * until a bring-up overlay enables them. The inner panel is reserved
- * and described as a second simple framebuffer, which gs-decon takes
- * over with brightness and screen off. The cover panel is not
- * described.
+ * controllers with their rails. The inner one is enabled; the cover
+ * one stays disabled until a bring-up overlay enables it. The inner
+ * panel is reserved and described as a second simple framebuffer, which
+ * gs-decon takes over with brightness and screen off. The cover panel
+ * is not described.
  */
 
 /dts-v1/;
@@ -269,7 +269,6 @@
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>;
 		google,vgpio2ap-sysreg = <&sysreg_vgpio2ap>;
 		wakeup-source;
-		status = "disabled";
 
 		regulators {
 			ldo25m: ldo25m {
@@ -295,7 +294,6 @@
 	 */
 	s2mpg13: pmic-2 {
 		compatible = "samsung,s2mpg13-pmic";
-		status = "disabled";
 
 		regulators {
 			ldo6s: ldo6s {
@@ -354,9 +352,8 @@
 /*
  * Cover touch: ST SALIXP (chip id 0x36 0x40) on USI6 SPI. USI6, SPI6 and
  * PERIC0 stay disabled in the SoC file. The touchscreen node stays
- * disabled here. A bring-up overlay enables that path and the main
- * PMIC, and the driver switches LDO25M and LDO26M. There is no
- * regulator-always-on.
+ * disabled here. A bring-up overlay enables that path, and the driver
+ * switches LDO25M and LDO26M. There is no regulator-always-on.
  */
 &usi6 {
 	samsung,mode = <USI_MODE_SPI>;
@@ -393,17 +390,19 @@
 /*
  * Inner touch: ST FST2 on USI0 SPI, on the Pixel 7 Pro touchscreen's bus
  * and pins. It reports the panel's height on X and its width on Y, right
- * to left, hence the swap and the inverted Y. Disabled like the cover's,
- * and its rails are the sub-PMIC's.
+ * to left, hence the swap and the inverted Y. Its rails are the
+ * sub-PMIC's.
  */
 &usi0 {
 	samsung,mode = <USI_MODE_SPI>;
+	status = "okay";
 };
 
 &spi_0 {
 	pinctrl-0 = <&spi0_bus &spi0_miso &spi0_cs_gpio>;
 	cs-gpios = <&gpp20 3 GPIO_ACTIVE_LOW>;
 	num-cs = <1>;
+	status = "okay";
 
 	inner_touch: touchscreen@0 {
 		compatible = "st,fst2";
@@ -421,7 +420,6 @@
 		touchscreen-swapped-x-y;
 		pinctrl-names = "default";
 		pinctrl-0 = <&ts_irq &ts_reset>;
-		status = "disabled";
 
 		controller-data {
 			samsung,spi-feedback-delay = <1>;

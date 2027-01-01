@@ -78,7 +78,7 @@ int client_gp_invoke_command(struct tee_client *client, u32 session_id,
 			     u32 command_id,
 			     struct gp_operation *operation,
 			     struct gp_return *gp_ret);
-void client_gp_request_cancellation(struct tee_client *client, u64 started);
+int client_gp_request_cancellation(struct tee_client *client, u64 started);
 
 /* GP internal */
 struct client_gp_operation {

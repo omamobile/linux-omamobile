@@ -380,7 +380,7 @@ static int mmu_fill_dma_pages(struct tee_mmu *mmu, struct page **pages)
 	if (!mmu->sgt || IS_ERR(mmu->sgt))
 		return -EINVAL;
 
-	for_each_sg_page(mmu->sgt->sgl, &piter, mmu->sgt->nents, 0) {
+	for_each_sgtable_page(mmu->sgt, &piter, 0) {
 		if (got >= mmu->nr_pages)
 			break;
 		pages[got++] = sg_page_iter_page(&piter);

@@ -35,6 +35,8 @@
 #include "client.h"
 
 /* Client/context */
+#define MC_MAX_PENDING_CANCELLATIONS	64
+
 struct tee_client {
 	/* PID of task that opened the device, 0 if kernel */
 	pid_t			pid;
@@ -181,7 +183,6 @@ static inline void cwsm_get(struct cwsm *cwsm)
 static void cwsm_release(struct kref *kref)
 {
 	struct cwsm *cwsm = container_of(kref, struct cwsm, kref);
-	struct tee_client *client = cwsm->client;
 	struct mcp_buffer_map map;
 
 	/* Unlist from client */
@@ -194,10 +195,8 @@ static void cwsm_release(struct kref *kref)
 	}
 	/* Release MMU */
 	tee_mmu_put(cwsm->mmu);
-	/* Release client token */
-	client_put(client);
 	/* Free */
-	mc_dev_devel("freed cwsm %p: client %p", cwsm, client);
+	mc_dev_devel("freed cwsm %p: client %p", cwsm, cwsm->client);
 	kfree(cwsm);
 	/* Decrement debug counter */
 	atomic_dec(&g_ctx.c_cwsms);
@@ -206,10 +205,17 @@ static void cwsm_release(struct kref *kref)
 static inline void cwsm_put(struct cwsm *cwsm)
 {
 	struct tee_client *client = cwsm->client;
+	int released;
 
 	mutex_lock(&client->quick_lock);
-	kref_put(&cwsm->kref, cwsm_release);
+	released = kref_put(&cwsm->kref, cwsm_release);
 	mutex_unlock(&client->quick_lock);
+	/*
+	 * Drop the client reference outside quick_lock: client_put() takes
+	 * closing_clients_lock, which debugfs takes before quick_lock.
+	 */
+	if (released)
+		client_put(client);
 }
 
 static inline struct cwsm *cwsm_find(struct tee_client *client,
@@ -425,10 +431,12 @@ static void client_release_gp_operations(struct tee_client *client)
 	mutex_lock(&client->quick_lock);
 	list_for_each_entry_safe(op, nop, &client->operations, list) {
 		/* Only cancelled operations are kzalloc'd */
+		if (!op->cancelled)
+			continue;
 		mc_dev_devel("flush cancelled operation %p for started %llu",
 			     op, op->started);
-		if (op->cancelled)
-			kfree(op);
+		list_del(&op->list);
+		kfree(op);
 	}
 	mutex_unlock(&client->quick_lock);
 }
@@ -896,40 +904,64 @@ int client_gp_invoke_command(struct tee_client *client, u32 session_id,
 	return ret;
 }
 
-void client_gp_request_cancellation(struct tee_client *client, u64 started)
+int client_gp_request_cancellation(struct tee_client *client, u64 started)
 {
 	struct client_gp_operation *op;
-	u64 slot;
+	u64 slot = 0;
 	bool found = false;
+	bool cancelled = false;
+	unsigned int pending_cancelled = 0;
+	int ret = 0;
 
-	/* Look for operation */
+	/* Look for live operation */
 	mutex_lock(&client->quick_lock);
-	list_for_each_entry(op, &client->operations, list)
-		if (op->started == started) {
-			slot = op->slot;
-			found = true;
-			mc_dev_devel(
-				"found no operation cancel for started %llu",
-				started);
-			break;
+	list_for_each_entry(op, &client->operations, list) {
+		if (op->started != started)
+			continue;
+		if (op->cancelled) {
+			cancelled = true;
+			continue;
 		}
+		slot = op->slot;
+		found = true;
+		mc_dev_devel("found operation cancel for started %llu",
+			     started);
+		break;
+	}
 
 	/* Operation not found: assume it is coming */
 	if (!found) {
-		op = kzalloc(sizeof(*op), GFP_KERNEL);
-		if (op) {
-			op->started = started;
-			op->cancelled = true;
-			list_add_tail(&op->list, &client->operations);
-			mc_dev_devel(
-				"add cancelled operation %p for started %llu",
-				op, op->started);
+		if (cancelled) {
+			/* Duplicate cancellation for an unmatched operation */
+			mutex_unlock(&client->quick_lock);
+			return 0;
 		}
+		list_for_each_entry(op, &client->operations, list) {
+			if (op->cancelled)
+				pending_cancelled++;
+		}
+		if (pending_cancelled >= MC_MAX_PENDING_CANCELLATIONS) {
+			mutex_unlock(&client->quick_lock);
+			mc_dev_err(-ENOMEM,
+				   "too many pending cancelled operations");
+			return -ENOMEM;
+		}
+		op = kzalloc(sizeof(*op), GFP_KERNEL);
+		if (!op) {
+			mutex_unlock(&client->quick_lock);
+			return -ENOMEM;
+		}
+		op->started = started;
+		op->cancelled = true;
+		list_add_tail(&op->list, &client->operations);
+		mc_dev_devel("add cancelled operation %p for started %llu",
+			     op, op->started);
 	}
 	mutex_unlock(&client->quick_lock);
 
 	if (found)
 		session_gp_request_cancellation(slot);
+	return ret;
 }
 
 bool client_gp_operation_add(struct tee_client *client,

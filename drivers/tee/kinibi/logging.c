@@ -326,6 +326,11 @@ void logging_run(void)
 int logging_init(phys_addr_t *buffer, u32 *size)
 {
 	log_ctx.started = false;
+	log_ctx.dead = false;
+	log_ctx.line_len = 0;
+	log_ctx.prev_source = 0;
+	log_ctx.line_log_level = 0;
+	log_ctx.line[0] = '\0';
 
 	/*
 	 * We are going to map this buffer into virtual address space in SWd.

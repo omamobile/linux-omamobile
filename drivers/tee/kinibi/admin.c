@@ -291,6 +291,12 @@ static int request_send(u32 command, const struct mc_uuid_t *uuid, bool is_gp,
 	memset(&g_request.request, 0, sizeof(g_request.request));
 	memset(&g_request.response, 0, sizeof(g_request.response));
 	/*
+	 * Start from clean completions: a cancelled or timed-out previous
+	 * request may have left a stale completion behind.
+	 */
+	reinit_completion_local(&g_request.client_complete);
+	reinit_completion_local(&g_request.server_complete);
+	/*
 	 * Do not update the request ID until it is dealt with, in case the
 	 * daemon arrives later.
 	 */
@@ -435,13 +441,19 @@ static int request_receive(void *address, u32 size)
 /* Must be called instead of request_receive() to cancel a pending request */
 static void request_cancel(void)
 {
-	/* Unlock write of data */
 	mutex_lock(&g_request.states_mutex);
-	if (g_request.server_state == DATA_SENT)
+	/* Unlock a server waiting to write data, if any */
+	if (g_request.server_state == RESPONSE_SENT ||
+	    g_request.server_state == DATA_SENT)
 		complete(&g_request.client_complete);
-
 	/* Return to idle state */
 	g_request.client_state = IDLE;
+	if (g_request.server_state == REQUEST_RECEIVED ||
+	    g_request.server_state == RESPONSE_SENT ||
+	    g_request.server_state == DATA_SENT)
+		g_request.server_state = READY;
+	/* Clear any stale response completion */
+	reinit_completion_local(&g_request.server_complete);
 	mutex_unlock(&g_request.states_mutex);
 }
 
@@ -650,10 +662,20 @@ static inline int load_token(struct mc_admin_load_info *token)
 	return ret;
 }
 
+static void complete_server_if_pending(void)
+{
+	mutex_lock(&g_request.states_mutex);
+	if (g_request.client_state == REQUEST_SENT ||
+	    g_request.client_state == BUFFERS_READY)
+		complete(&g_request.server_complete);
+	mutex_unlock(&g_request.states_mutex);
+}
+
 static ssize_t admin_write(struct file *file, const char __user *user,
 			   size_t len, loff_t *off)
 {
 	int ret;
+	bool notify_server = false;
 
 	/* No offset allowed */
 	if (*off) {
@@ -670,7 +692,8 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 			mc_dev_err(ret, "expected client state %d, not %d",
 				   REQUEST_SENT, g_request.client_state);
 			g_request.response.error_no = EPIPE;
-			goto err;
+			server_state_change(READY);
+			return ret;
 		}
 
 		/* Receive response header */
@@ -679,6 +702,7 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 			ret = -ECOMM;
 			mc_dev_err(ret, "failed to get response from daemon");
 			g_request.response.error_no = EPIPE;
+			notify_server = true;
 			goto err;
 		}
 
@@ -690,16 +714,25 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 				   g_request.request.request_id,
 				   g_request.response.request_id);
 			g_request.response.error_no = EPIPE;
+			notify_server = true;
 			goto err;
 		}
 
 		/* Response header is acceptable */
 		ret = sizeof(g_request.response);
-		if (g_request.response.length)
-			server_state_change(RESPONSE_SENT);
-		else
-			server_state_change(READY);
-
+		mutex_lock(&g_request.states_mutex);
+		if (g_request.client_state == REQUEST_SENT) {
+			if (g_request.response.length)
+				g_request.server_state = RESPONSE_SENT;
+			else
+				g_request.server_state = READY;
+			notify_server = true;
+		} else {
+			/* Request was cancelled while copying the header */
+			g_request.server_state = READY;
+			ret = -EPIPE;
+		}
+		mutex_unlock(&g_request.states_mutex);
 		goto end;
 	} else if (server_state_is(RESPONSE_SENT)) {
 		/* Server is waiting */
@@ -716,13 +749,18 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 		}
 
 		/* Check client state */
-		if (!client_state_is(BUFFERS_READY)) {
-			ret = -EPIPE;
-			mc_dev_err(ret, "expected client state %d, not %d",
-				   BUFFERS_READY, g_request.client_state);
+		mutex_lock(&g_request.states_mutex);
+		if (g_request.client_state != BUFFERS_READY) {
 			g_request.response.error_no = EPIPE;
-			goto err;
+			g_request.server_state = READY;
+			mc_dev_err(-EPIPE,
+				   "expected client state %d, not %d",
+				   BUFFERS_READY, g_request.client_state);
+			mutex_unlock(&g_request.states_mutex);
+			return -EPIPE;
 		}
+		mutex_unlock(&g_request.states_mutex);
+		notify_server = true;
 
 		/* We do not deal with several writes */
 		if (len != g_request.size)
@@ -737,8 +775,13 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 		}
 
 		ret = len;
-		server_state_change(READY);
-		goto end;
+		mutex_lock(&g_request.states_mutex);
+		g_request.server_state = READY;
+		if (g_request.client_state == BUFFERS_READY)
+			complete(&g_request.server_complete);
+		mutex_unlock(&g_request.states_mutex);
+		notify_server = false;
+		return ret;
 	} else {
 		ret = -ECOMM;
 		goto err;
@@ -747,7 +790,8 @@ static ssize_t admin_write(struct file *file, const char __user *user,
 err:
 	server_state_change(READY);
 end:
-	complete(&g_request.server_complete);
+	if (notify_server)
+		complete_server_if_pending();
 	return ret;
 }
 
@@ -793,29 +837,43 @@ static long admin_ioctl(struct file *file, unsigned int cmd,
 			break;
 
 		/* Check client state */
-		if (!client_state_is(REQUEST_SENT)) {
-			ret = -EPIPE;
-			mc_dev_err(ret, "expected client state %d, not %d",
-				   REQUEST_SENT, g_request.client_state);
+		mutex_lock(&g_request.states_mutex);
+		if (g_request.client_state != REQUEST_SENT) {
 			g_request.response.error_no = EPIPE;
-			complete(&g_request.server_complete);
+			mc_dev_err(-EPIPE,
+				   "expected client state %d, not %d",
+				   REQUEST_SENT, g_request.client_state);
+			mutex_unlock(&g_request.states_mutex);
+			ret = -EPIPE;
 			break;
 		}
+		mutex_unlock(&g_request.states_mutex);
 
 		/* Send request (the driver request mutex is held) */
 		ret = copy_to_user(uarg, &g_request.request,
 				   sizeof(g_request.request));
 		if (ret) {
+			g_request.response.error_no = EPROTO;
 			server_state_change(READY);
-			complete(&g_request.server_complete);
+			complete_server_if_pending();
 			ret = -EPROTO;
 			break;
 		}
 
 		/* Now that the daemon got it, update the request ID */
+		mutex_lock(&g_request.states_mutex);
+		if (g_request.client_state != REQUEST_SENT) {
+			/* Request was cancelled while copying it */
+			g_request.response.error_no = EPIPE;
+			g_request.server_state = READY;
+			mutex_unlock(&g_request.states_mutex);
+			ret = -EPIPE;
+			break;
+		}
 		g_request.request_id++;
-
-		server_state_change(REQUEST_RECEIVED);
+		g_request.server_state = REQUEST_RECEIVED;
+		mutex_unlock(&g_request.states_mutex);
+		ret = 0;
 		break;
 	}
 	case MC_ADMIN_IO_GET_INFO: {
@@ -966,10 +1024,16 @@ int mc_admin_init(struct cdev *cdev, int (*tee_start_cb)(void),
 		  void (*tee_stop_cb)(void))
 {
 	mutex_init(&l_ctx.admin_tgid_mutex);
+	l_ctx.admin_tgid = 0;
 	/* Requests from driver to daemon */
 	mutex_init(&g_request.mutex);
 	mutex_init(&g_request.states_mutex);
 	g_request.request_id = 42;
+	g_request.client_state = IDLE;
+	g_request.server_state = NOT_CONNECTED;
+	g_request.buffer = NULL;
+	g_request.size = 0;
+	g_request.lock_channel_during_freeze = false;
 	init_completion(&g_request.client_complete);
 	init_completion(&g_request.server_complete);
 	l_ctx.tee_stop_notifier.notifier_call = tee_stop_notifier_fn;
@@ -989,4 +1053,5 @@ void mc_admin_exit(void)
 	nq_unregister_tee_stop_notifier(&l_ctx.tee_stop_notifier);
 	if (!l_ctx.last_tee_ret)
 		l_ctx.tee_stop_cb();
+	l_ctx.is_initialised = false;
 }

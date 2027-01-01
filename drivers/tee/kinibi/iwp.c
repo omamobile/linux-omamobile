@@ -922,8 +922,6 @@ err_slots:
 static void iwp_session_release(
 	struct iwp_session *iwp_session)
 {
-	iwp_session->state = IWP_SESSION_CLOSED;
-
 	/* Remove from list of sessions */
 	mutex_lock(&l_ctx.sessions_lock);
 	list_del(&iwp_session->list);
@@ -949,6 +947,7 @@ int iwp_close_session(
 	/* Send IWP close command */
 	ret = iwp_cmd(iwp_session, SID_CLOSE_SESSION, NULL, false);
 
+	iwp_session->state = IWP_SESSION_CLOSED;
 	mutex_unlock(&iwp_session->iws_lock);
 	iwp_session_release(iwp_session);
 	mc_dev_devel("close session %x ret %d state %s", iwp_session->sid,
@@ -967,10 +966,12 @@ int iwp_invoke_command_prepare(
 	struct interworld_session *iws;
 	int ret = 0;
 
-	if (iwp_session->state != IWP_SESSION_RUNNING)
-		return iwp_set_ret(-EBADFD, gp_ret);
-
 	mutex_lock(&iwp_session->iws_lock);
+	if (iwp_session->state != IWP_SESSION_RUNNING) {
+		mutex_unlock(&iwp_session->iws_lock);
+		return iwp_set_ret(-EBADFD, gp_ret);
+	}
+
 	iws = slot_to_iws(iwp_session->slot);
 	memset(iws, 0, sizeof(*iws));
 	iws->session_handle = iwp_session->sid;
@@ -1047,8 +1048,29 @@ int iwp_request_cancellation(
 	u64 slot)
 {
 	/* Pseudo IWP session for cancellation */
-	struct iwp_session *iwp_session;
+	struct iwp_session *iwp_session, *candidate;
+	bool live = false;
 	int ret;
+
+	/*
+	 * Only cancel a slot that still belongs to a live GP session; a
+	 * caller-supplied slot value must never be sent to the TEE unchecked
+	 * (IWS slots are global and reused between clients).
+	 */
+	mutex_lock(&l_ctx.sessions_lock);
+	list_for_each_entry(candidate, &l_ctx.sessions, list) {
+		if (candidate->slot == slot &&
+		    candidate->sid != SID_CANCEL_OPERATION) {
+			live = true;
+			break;
+		}
+	}
+	mutex_unlock(&l_ctx.sessions_lock);
+	if (!live) {
+		mc_dev_err(-ENXIO, "cancel request for unknown slot %llu",
+			   slot);
+		return -ENXIO;
+	}
 
 	iwp_session = kzalloc_obj(*iwp_session, GFP_KERNEL);
 	if (!iwp_session)
@@ -1221,6 +1243,8 @@ int iwp_init(void)
 {
 	int i;
 
+	l_ctx.iwp_dead = false;
+	l_ctx.last_cmds_index = 0;
 	l_ctx.iws = nq_get_iwp_buffer();
 	INIT_LIST_HEAD(&l_ctx.free_iws);
 	INIT_LIST_HEAD(&l_ctx.allocd_iws);

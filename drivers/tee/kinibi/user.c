@@ -405,9 +405,8 @@ err_mmu:
 			break;
 		}
 
-		client_gp_request_cancellation(client,
-					       cancel.operation.started);
-		ret = 0;
+		ret = client_gp_request_cancellation(client,
+						     cancel.operation.started);
 		break;
 	}
 	default:

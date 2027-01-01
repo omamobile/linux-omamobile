@@ -48,6 +48,8 @@ struct nq_session {
 	u64			cpu_clk;
 	/* This TA is of Global Platform type, set by upper layer */
 	int			is_gp;
+	/* Session exited: notifications must not be queued any more */
+	bool			exited;
 };
 
 /* Notification queue channel */

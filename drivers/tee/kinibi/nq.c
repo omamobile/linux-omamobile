@@ -459,13 +459,15 @@ void nq_session_init(struct nq_session *session, bool is_gp)
 	session->state = NQ_NOTIF_IDLE;
 	session->cpu_clk = 0;
 	session->is_gp = is_gp;
+	session->exited = false;
 }
 
 void nq_session_exit(struct nq_session *session)
 {
 	mutex_lock(&l_ctx.notifications_mutex);
+	session->exited = true;
 	if (!list_empty(&session->list))
-		list_del(&session->list);
+		list_del_init(&session->list);
 	mutex_unlock(&l_ctx.notifications_mutex);
 }
 
@@ -483,6 +485,10 @@ int nq_session_notify(struct nq_session *session, u32 id, u32 payload)
 	int ret = 0;
 
 	mutex_lock(&l_ctx.notifications_mutex);
+	if (session->exited) {
+		mutex_unlock(&l_ctx.notifications_mutex);
+		return -ENXIO;
+	}
 	session->id = id;
 	session->payload = payload;
 	if (!list_empty(&l_ctx.notifications) || notif_queue_full()) {
@@ -1661,6 +1667,14 @@ int nq_init(void)
 	unsigned long default_mask;
 	int ret;
 
+	/* Reset state that may have survived a previous probe/remove cycle */
+	l_ctx.tee_hung = false;
+	l_ctx.log_buffer_busy = false;
+	l_ctx.tee_version = NULL;
+	l_ctx.tee_sched_ffa_handle = 0;
+	l_ctx.mci_ffa_handle = 0;
+	l_ctx.trace_ffa_handle = 0;
+
 	ret = mc_clock_init();
 	if (ret)
 		goto err_clock;
@@ -1757,8 +1771,14 @@ void nq_exit(void)
 	l_ctx.tee_sched = NULL;
 	l_ctx.dump.buf = NULL;
 	l_ctx.dump.off = 0;
+	l_ctx.tee_version = NULL;
 	keep_trace = l_ctx.trace_ffa_handle != 0;
 	logging_exit(keep_trace);
+	/* Handles are stale on a later probe even if reclaim failed above */
+	l_ctx.trace_ffa_handle = 0;
+	l_ctx.mci_ffa_handle = 0;
+	l_ctx.tee_sched_ffa_handle = 0;
+	l_ctx.log_buffer_busy = false;
 	mc_clock_exit();
 }
 

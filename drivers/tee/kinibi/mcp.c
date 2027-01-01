@@ -65,6 +65,8 @@ static struct {
 	struct list_head	sessions;
 	/* TEE bad state detection */
 	struct notifier_block	tee_stop_notifier;
+	/* Cached SWd version information */
+	struct mc_version_info	version_info;
 	u32			timeout_period;
 	/* Log of last commands */
 #define LAST_CMDS_SIZE 1024
@@ -462,19 +464,17 @@ static inline int __mcp_get_version(struct mc_version_info *version_info)
 
 int mcp_get_version(struct mc_version_info *version_info)
 {
-	static struct mc_version_info static_version_info;
-
 	/* If cache empty, get version from the SWd and cache it */
-	if (!static_version_info.version_nwd) {
-		int ret = __mcp_get_version(&static_version_info);
+	if (!l_ctx.version_info.version_nwd) {
+		int ret = __mcp_get_version(&l_ctx.version_info);
 
 		if (ret)
 			return ret;
 	}
 
 	/* Copy cached version */
-	memcpy(version_info, &static_version_info, sizeof(*version_info));
-	nq_set_version_ptr(static_version_info.product_id);
+	memcpy(version_info, &l_ctx.version_info, sizeof(*version_info));
+	nq_set_version_ptr(l_ctx.version_info.product_id);
 	return 0;
 }
 
@@ -649,6 +649,9 @@ int mcp_notify(struct mcp_session *session)
 {
 	if (l_ctx.mcp_dead)
 		return -EHOSTUNREACH;
+
+	if (!mcp_session_isrunning(session))
+		return -ENXIO;
 
 	if (session->sid == SID_MCP)
 		mc_dev_devel("notify MCP");
@@ -836,6 +839,9 @@ static const struct file_operations debug_last_cmds_ops = {
 
 int mcp_init(void)
 {
+	/* Reset state left by a previous probe/remove cycle */
+	l_ctx.mcp_dead = false;
+	memset(&l_ctx.version_info, 0, sizeof(l_ctx.version_info));
 	l_ctx.buffer = nq_get_mcp_buffer();
 	mutex_init(&l_ctx.buffer_mutex);
 	init_completion(&l_ctx.mcp_session.completion);

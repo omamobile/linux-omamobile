@@ -63,6 +63,7 @@
 #include <linux/poll.h>
 #include <linux/random.h>
 #include <linux/regulator/consumer.h>
+#include <linux/rwsem.h>
 #include <linux/skbuff.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
@@ -636,6 +637,7 @@ struct mtk_ccci {
 	u16 *frg_buf_id;
 	u32 bat_wr, frg_wr, pit_rd;
 	u8 pit_seq;
+	bool pit_stalled;		/* PIT desync: RX halted until restart */
 	struct sk_buff *rx_skb;		/* packet being assembled */
 	int rx_channel;
 	bool rx_drop;
@@ -733,9 +735,12 @@ struct mtk_ccci {
 	struct miscdevice md_sta_misc;
 	bool ccb_ctrl_registered;
 	bool md_sta_registered;
+	bool net_initialized;
+	int num_ports;
 	bool removed;
 	atomic_t open_count;
 	struct completion all_closed;
+	struct rw_semaphore op_lock;	/* fops vs teardown */
 	struct kobject kobj;
 	bool kobj_added;
 	wait_queue_head_t state_wq;
@@ -2256,6 +2261,27 @@ static bool ccci_get(struct mtk_ccci *ccci)
 	return true;
 }
 
+/*
+ * Every file operation that touches shared driver state or hardware runs
+ * under the read side of op_lock. Teardown sets ->removed, wakes blocked
+ * operations, then takes the write side before stopping hardware and
+ * unregistering netdevs, so no in-flight fop can race the teardown.
+ */
+static bool ccci_op_begin(struct mtk_ccci *ccci)
+{
+	down_read(&ccci->op_lock);
+	if (READ_ONCE(ccci->removed)) {
+		up_read(&ccci->op_lock);
+		return false;
+	}
+	return true;
+}
+
+static void ccci_op_end(struct mtk_ccci *ccci)
+{
+	up_read(&ccci->op_lock);
+}
+
 static bool ccci_port_tx_allowed(const struct ccci_port *port)
 {
 	const struct mtk_ccci *ccci = port->ccci;
@@ -2302,31 +2328,40 @@ static ssize_t ccci_port_read(struct file *file, char __user *buf,
 	struct mtk_ccci *ccci = port->ccci;
 	struct sk_buff *skb;
 	size_t len;
-	int ret;
+	ssize_t ret;
+
+	if (!ccci_op_begin(ccci))
+		return -ENODEV;
 
 	for (;;) {
 		skb = skb_dequeue(&port->rx_list);
 		if (skb)
 			break;
-		if (READ_ONCE(ccci->removed))
-			return -ENODEV;
-		if (file->f_flags & O_NONBLOCK)
-			return -EAGAIN;
+		if (READ_ONCE(ccci->removed)) {
+			ret = -ENODEV;
+			goto out;
+		}
+		if (file->f_flags & O_NONBLOCK) {
+			ret = -EAGAIN;
+			goto out;
+		}
 		ret = wait_event_interruptible(port->rx_wq,
 					       !skb_queue_empty(&port->rx_list) ||
 					       READ_ONCE(ccci->removed));
 		if (ret)
-			return ret;
+			goto out;
 	}
 
 	len = min(skb->len, count);
 	if (len < skb->len && port->user_header) {
 		skb_queue_head(&port->rx_list, skb);
-		return -EMSGSIZE;
+		ret = -EMSGSIZE;
+		goto out;
 	}
 	if (copy_to_user(buf, skb->data, len)) {
 		skb_queue_head(&port->rx_list, skb);
-		return -EFAULT;
+		ret = -EFAULT;
+		goto out;
 	}
 	/* stream ports hand out the rest on the next read */
 	if (len < skb->len) {
@@ -2336,8 +2371,10 @@ static ssize_t ccci_port_read(struct file *file, char __user *buf,
 		kfree_skb(skb);
 	}
 	port->rx_pkts++;
-
-	return len;
+	ret = len;
+out:
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static ssize_t ccci_port_write(struct file *file, const char __user *buf,
@@ -2347,19 +2384,25 @@ static ssize_t ccci_port_write(struct file *file, const char __user *buf,
 	struct mtk_ccci *ccci = port->ccci;
 	struct ccci_header hdr = { };
 	size_t off = 0, len = count;
-	void *data;
-	int ret;
+	void *data = NULL;
+	ssize_t ret;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
-	if (!ccci_port_tx_allowed(port))
-		return -ENODEV;
+	if (!ccci_port_tx_allowed(port)) {
+		ret = -ENODEV;
+		goto out;
+	}
 
 	if (port->user_header) {
-		if (count < sizeof(hdr))
-			return -EINVAL;
-		if (copy_from_user(&hdr, buf, sizeof(hdr)))
-			return -EFAULT;
+		if (count < sizeof(hdr)) {
+			ret = -EINVAL;
+			goto out;
+		}
+		if (copy_from_user(&hdr, buf, sizeof(hdr))) {
+			ret = -EFAULT;
+			goto out;
+		}
 		off = sizeof(hdr);
 		len = count - off;
 	} else {
@@ -2368,16 +2411,20 @@ static ssize_t ccci_port_write(struct file *file, const char __user *buf,
 	}
 	/* packets can't be split, streams can: write what fits */
 	if (len > CCMNI_MTU - sizeof(hdr)) {
-		if (port->user_header)
-			return -EMSGSIZE;
+		if (port->user_header) {
+			ret = -EMSGSIZE;
+			goto out;
+		}
 		len = CCMNI_MTU - sizeof(hdr);
 	}
 	hdr.channel = cpu_to_le16(port->tx_ch);
 	hdr.data[1] = cpu_to_le32(sizeof(hdr) + len);
 
 	data = memdup_user(buf + off, len);
-	if (IS_ERR(data))
-		return PTR_ERR(data);
+	if (IS_ERR(data)) {
+		ret = PTR_ERR(data);
+		goto out;
+	}
 
 	mutex_lock(&port->tx_mutex);
 	ret = ccci_send(ccci, port->txq, &hdr, data, len,
@@ -2387,7 +2434,10 @@ static ssize_t ccci_port_write(struct file *file, const char __user *buf,
 	if (!ret)
 		port->tx_pkts++;
 
-	return ret ? ret : off + len;
+	ret = ret ? ret : off + len;
+out:
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
@@ -2396,13 +2446,14 @@ static __poll_t ccci_port_poll(struct file *file, poll_table *wait)
 	struct mtk_ccci *ccci = port->ccci;
 	__poll_t mask = 0;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return EPOLLHUP | EPOLLERR;
 	poll_wait(file, &port->rx_wq, wait);
 	if (!skb_queue_empty(&port->rx_list))
 		mask |= EPOLLIN | EPOLLRDNORM;
 	if (ccci_port_tx_allowed(port))
 		mask |= EPOLLOUT | EPOLLWRNORM;
+	ccci_op_end(ccci);
 	return mask;
 }
 
@@ -2530,15 +2581,11 @@ static long ccci_common_ioctl(struct mtk_ccci *ccci, unsigned int cmd,
 	}
 }
 
-static long ccci_port_ioctl(struct file *file, unsigned int cmd,
-			    unsigned long arg)
+static long ccci_port_ioctl_locked(struct ccci_port *port, unsigned int cmd,
+				   unsigned long arg)
 {
-	struct ccci_port *port = file->private_data;
 	struct mtk_ccci *ccci = port->ccci;
 	void __user *uarg = (void __user *)arg;
-
-	if (READ_ONCE(ccci->removed))
-		return -ENODEV;
 
 	switch (cmd) {
 	case CCCI_IOC_LEGACY_RPC_BUF_INDEX:
@@ -2599,6 +2646,20 @@ static long ccci_port_ioctl(struct file *file, unsigned int cmd,
 	}
 }
 
+static long ccci_port_ioctl(struct file *file, unsigned int cmd,
+			    unsigned long arg)
+{
+	struct ccci_port *port = file->private_data;
+	struct mtk_ccci *ccci = port->ccci;
+	long ret;
+
+	if (!ccci_op_begin(ccci))
+		return -ENODEV;
+	ret = ccci_port_ioctl_locked(port, cmd, arg);
+	ccci_op_end(ccci);
+	return ret;
+}
+
 /*
  * The RPC server maps the DRDI region: it copies the RF parameter sets of
  * this board variant from the modem image there when the modem asks for it.
@@ -2609,20 +2670,28 @@ static int ccci_port_mmap(struct file *file, struct vm_area_struct *vma)
 	struct mtk_ccci *ccci = port->ccci;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	phys_addr_t phys;
+	int ret;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
 	if (port->rx_ch != CCCI_RPC_RX || !ccci->smem[SMEM_MD_DRDI].valid ||
 	    ccci->smem[SMEM_MD_DRDI].cached || vma->vm_pgoff || !size ||
-	    size > PAGE_ALIGN(ccci->smem[SMEM_MD_DRDI].size))
-		return -EINVAL;
+	    size > PAGE_ALIGN(ccci->smem[SMEM_MD_DRDI].size)) {
+		ret = -EINVAL;
+		goto out;
+	}
 	phys = ccci->nc_smem_phys + ccci->smem[SMEM_MD_DRDI].ap_offset;
-	if (!IS_ALIGNED(phys, PAGE_SIZE))
-		return -EINVAL;
+	if (!IS_ALIGNED(phys, PAGE_SIZE)) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-	return remap_pfn_range(vma, vma->vm_start, PHYS_PFN(phys), size,
-			       vma->vm_page_prot);
+	ret = remap_pfn_range(vma, vma->vm_start, PHYS_PFN(phys), size,
+			      vma->vm_page_prot);
+out:
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static const struct file_operations ccci_port_fops = {
@@ -3159,6 +3228,13 @@ static int dpmaif_poll(struct napi_struct *napi, int budget)
 
 	dpmaif_tx_release(ccci);
 
+	if (READ_ONCE(ccci->pit_stalled)) {
+		if (napi_complete_done(napi, 0))
+			writel(DPMAIF_DL_INT_QDONE,
+			       ccci->dpmaif_ao + DPMAIF_AO_UL_APDL_L2TIMSR0);
+		return 0;
+	}
+
 	wr = readl(pd + DPMAIF_DL_PIT_STA3) & DPMAIF_DL_PIT_WRIDX;
 	while (ccci->pit_rd != wr && done < budget) {
 		const u32 *pit = ccci->dpmaif_pit.cpu +
@@ -3169,6 +3245,7 @@ static int dpmaif_poll(struct napi_struct *napi, int budget)
 			dev_err_ratelimited(ccci->dev, "PIT %u: sequence %lu, expected %u\n",
 					    ccci->pit_rd, FIELD_GET(PIT_SEQ, pit[3]),
 					    ccci->pit_seq);
+			WRITE_ONCE(ccci->pit_stalled, true);
 			break;
 		}
 		ccci->pit_seq = ccci->pit_seq == PIT_SEQ_MAX ? 0 : ccci->pit_seq + 1;
@@ -3213,12 +3290,24 @@ static int dpmaif_poll(struct napi_struct *napi, int budget)
 		dpmaif_add(pd + DPMAIF_PD_PIT_ADD, pits);
 
 	if (done < budget && napi_complete_done(napi, done)) {
-		writel(DPMAIF_DL_INT_QDONE,
-		       ccci->dpmaif_ao + DPMAIF_AO_UL_APDL_L2TIMCR0);
-		/* the irq handler cleared the status: catch what came since */
-		if ((readl(pd + DPMAIF_DL_PIT_STA3) & DPMAIF_DL_PIT_WRIDX) !=
-		    ccci->pit_rd)
-			napi_schedule(napi);
+		if (READ_ONCE(ccci->pit_stalled)) {
+			/*
+			 * The PIT ring is desynchronised: keep the RX
+			 * completion interrupt masked instead of rescheduling
+			 * NAPI on the same unconsumed entry forever. The queue
+			 * stays halted until the next modem start reinitialises
+			 * the data path.
+			 */
+			writel(DPMAIF_DL_INT_QDONE,
+			       ccci->dpmaif_ao + DPMAIF_AO_UL_APDL_L2TIMSR0);
+		} else {
+			writel(DPMAIF_DL_INT_QDONE,
+			       ccci->dpmaif_ao + DPMAIF_AO_UL_APDL_L2TIMCR0);
+			/* the irq handler cleared the status: catch what came since */
+			if ((readl(pd + DPMAIF_DL_PIT_STA3) &
+			     DPMAIF_DL_PIT_WRIDX) != ccci->pit_rd)
+				napi_schedule(napi);
+		}
 	}
 	return done;
 }
@@ -3257,7 +3346,8 @@ static irqreturn_t dpmaif_irq(int irq, void *data)
 
 	if (dl & DPMAIF_DL_INT_QDONE)
 		writel(DPMAIF_DL_INT_QDONE, ao + DPMAIF_AO_UL_APDL_L2TIMSR0);
-	if ((dl & DPMAIF_DL_INT_QDONE) || (ul & DPMAIF_UL_INT_QDONE))
+	if ((ul & DPMAIF_UL_INT_QDONE) ||
+	    ((dl & DPMAIF_DL_INT_QDONE) && !READ_ONCE(ccci->pit_stalled)))
 		napi_schedule(&ccci->napi);
 
 	return IRQ_HANDLED;
@@ -3366,6 +3456,7 @@ static void ccci_dpmaif_start(struct mtk_ccci *ccci)
 	ccci->bat_wr = ccci->frg_wr = DPMAIF_BAT_FILL;
 	ccci->pit_rd = 0;
 	ccci->pit_seq = 0;
+	ccci->pit_stalled = false;
 	ccci->drb_wr = ccci->drb_rel = 0;
 	ccci->rx_channel = CCMNI_NUM;
 	dev_info(ccci->dev, "DPMAIF up: arb %#x ul mask %#x dl mask %#x\n",
@@ -3485,21 +3576,32 @@ static void ccci_net_exit(struct mtk_ccci *ccci)
 	int i;
 
 	for (i = 0; i < CCMNI_NUM; i++) {
+		if (!ccci->ccmni[i])
+			continue;
 		unregister_netdev(ccci->ccmni[i]);
 		free_netdev(ccci->ccmni[i]);
+		ccci->ccmni[i] = NULL;
 	}
 	if (ccci->dpmaif_up) {
 		disable_irq(ccci->irq_dpmaif);
 		napi_disable(&ccci->napi);
+		ccci->dpmaif_up = false;
 	}
-	netif_napi_del(&ccci->napi);
-	free_netdev(ccci->napi_dev);
+	if (ccci->napi_dev) {
+		netif_napi_del(&ccci->napi);
+		free_netdev(ccci->napi_dev);
+		ccci->napi_dev = NULL;
+	}
 	dev_kfree_skb_any(ccci->rx_skb);
+	ccci->rx_skb = NULL;
+	if (!ccci->drb_skb)
+		return;
 	for (i = 0; i < DPMAIF_DRB_CNT; i++)
 		if (ccci->drb_skb[i].skb) {
 			dma_unmap_single(ccci->dev, ccci->drb_skb[i].dma,
 					 ccci->drb_skb[i].len, DMA_TO_DEVICE);
 			dev_kfree_skb_any(ccci->drb_skb[i].skb);
+			ccci->drb_skb[i].skb = NULL;
 		}
 }
 
@@ -3704,6 +3806,10 @@ static int ccci_stop_user(struct mtk_ccci *ccci)
 
 	if (!mutex_trylock(&ccci->lock))
 		return -EBUSY;
+	if (READ_ONCE(ccci->removed)) {
+		mutex_unlock(&ccci->lock);
+		return -ENODEV;
+	}
 	ret = ccci_stop_locked(ccci);
 	mutex_unlock(&ccci->lock);
 	return ret;
@@ -3716,7 +3822,8 @@ static void ccci_recovery_work(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&ccci->lock);
-	if (ccci->state == MD_STATE_OFF || ccci->state == MD_STATE_STOPPED ||
+	if (READ_ONCE(ccci->removed) || ccci->state == MD_STATE_OFF ||
+	    ccci->state == MD_STATE_STOPPED ||
 	    ccci->state == MD_STATE_FAILED)
 		goto out;
 	ccci_set_state(ccci, MD_STATE_EXCEPTION);
@@ -3725,8 +3832,11 @@ static void ccci_recovery_work(struct work_struct *work)
 	if (!ccci->wdt_fired)
 		wait_event_timeout(ccci->state_wq,
 				   READ_ONCE(ccci->ee_pass) ||
-				   READ_ONCE(ccci->wdt_fired),
+				   READ_ONCE(ccci->wdt_fired) ||
+				   READ_ONCE(ccci->removed),
 				   msecs_to_jiffies(3000));
+	if (READ_ONCE(ccci->removed))
+		goto out;
 	ret = ccci_stop_locked(ccci);
 	dev_err(ccci->dev, "modem stopped after exception%s\n",
 		ret ? " with power-off errors" : "");
@@ -3743,6 +3853,10 @@ static int ccci_start(struct mtk_ccci *ccci)
 
 	if (!mutex_trylock(&ccci->lock))
 		return -EBUSY;
+	if (READ_ONCE(ccci->removed)) {
+		ret = -ENODEV;
+		goto out;
+	}
 	ccci_irqs(ccci, false);
 	ccci_wdt_irq_enable(ccci, false);
 	cancel_work_sync(&ccci->rx_work);
@@ -3778,8 +3892,14 @@ static int ccci_start(struct mtk_ccci *ccci)
 		ccci->dvfsrc_started = true;
 	}
 
-	ccci_smc(CCIF_CLK_REQUEST, 0, &res);
-	ccci->ccif_clk_held = true;
+	if (!ccci->ccif_clk_held) {
+		/*
+		 * A failed power-off keeps the CCIF clock request held; reuse
+		 * that request instead of taking a second reference on retry.
+		 */
+		ccci_smc(CCIF_CLK_REQUEST, 0, &res);
+		ccci->ccif_clk_held = true;
+	}
 	ccci_clear_smem(ccci);
 	ccci_ccif_reset(ccci);
 	ccci_set_state(ccci, MD_STATE_WAIT_HS1);
@@ -3834,7 +3954,8 @@ static int ccci_start(struct mtk_ccci *ccci)
 		ccci_dpmaif_start(ccci);
 
 	if (!wait_event_timeout(ccci->state_wq,
-				ccci->state != MD_STATE_WAIT_HS1,
+				ccci->state != MD_STATE_WAIT_HS1 ||
+				READ_ONCE(ccci->removed),
 				30 * HZ)) {
 		dev_err(ccci->dev, "no handshake from the modem\n");
 		ccci_smc(MD_POWER_CONFIG, MD_BOOT_STATUS, &res);
@@ -3843,11 +3964,18 @@ static int ccci_start(struct mtk_ccci *ccci)
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
+	if (READ_ONCE(ccci->removed)) {
+		ret = -ENODEV;
+		goto fail;
+	}
 	/* the modem loads its NVRAM through the FS channel before HS2 */
 	wait_event_timeout(ccci->state_wq,
-			   ccci->state != MD_STATE_WAIT_HS2,
+			   ccci->state != MD_STATE_WAIT_HS2 ||
+			   READ_ONCE(ccci->removed),
 			   ccci->exception ? 0 : 120 * HZ);
 	ret = ccci->state == MD_STATE_READY ? 0 : -EIO;
+	if (READ_ONCE(ccci->removed))
+		ret = -ENODEV;
 	if (ret)
 		goto fail;
 	ccci_smc(CCIF_CLK_RELEASE, 0, &res);
@@ -3899,6 +4027,8 @@ static ssize_t state_store(struct device *dev, struct device_attribute *attr,
 	struct mtk_ccci *ccci = dev_get_drvdata(dev);
 	int ret;
 
+	if (READ_ONCE(ccci->removed))
+		return -ENODEV;
 	if (sysfs_streq(buf, "assert")) {
 		ccci_ccif_kick(ccci, CCIF_H2D_FORCE_ASSERT);
 		return count;
@@ -4233,6 +4363,55 @@ static void __iomem *ccci_ioremap_shared(struct platform_device *pdev,
 	return devm_ioremap(&pdev->dev, res->start, resource_size(res));
 }
 
+/*
+ * Common teardown for probe failure and driver removal. It first blocks new
+ * file operations and waits for in-flight ones to leave via op_lock, then
+ * stops the modem/workqueues and removes the netdevs and char devices, and
+ * finally drops the driver reference and waits for every open descriptor
+ * (including mmap-held file references) to close before devres can free the
+ * driver state.
+ */
+static void ccci_teardown(struct mtk_ccci *ccci)
+{
+	int i;
+
+	WRITE_ONCE(ccci->removed, true);
+	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++)
+		wake_up_interruptible_all(&ccci->ports[i].rx_wq);
+	wake_up_all(&ccci->state_wq);
+
+	down_write(&ccci->op_lock);
+
+	mutex_lock(&ccci->lock);
+	if (ccci->irqs_on || ccci->wdt_on || ccci->modem_powered ||
+	    ccci->dpmaif_up || ccci->clks_on || ccci->ccif_clk_held)
+		ccci_stop_locked(ccci);
+	mutex_unlock(&ccci->lock);
+
+	ccci_irqs(ccci, false);
+	ccci_wdt_irq_enable(ccci, false);
+	cancel_work_sync(&ccci->rx_work);
+	cancel_work_sync(&ccci->recovery_work);
+
+	for (i = 0; i < ccci->num_ports; i++) {
+		misc_deregister(&ccci->ports[i].misc);
+		skb_queue_purge(&ccci->ports[i].rx_list);
+		wake_up_interruptible_all(&ccci->ports[i].rx_wq);
+	}
+	ccci->num_ports = 0;
+	ccci_aux_cleanup(ccci);
+	wake_up_all(&ccci->state_wq);
+	if (ccci->net_initialized) {
+		ccci_net_exit(ccci);
+		ccci->net_initialized = false;
+	}
+
+	up_write(&ccci->op_lock);
+
+	if (!atomic_dec_and_test(&ccci->open_count))
+		wait_for_completion(&ccci->all_closed);
+}
+
 static int mtk_ccci_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -4245,6 +4424,7 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	ccci->dev = dev;
 	mutex_init(&ccci->lock);
+	init_rwsem(&ccci->op_lock);
 	init_waitqueue_head(&ccci->state_wq);
 	INIT_WORK(&ccci->rx_work, ccci_rx_work);
 	INIT_WORK(&ccci->recovery_work, ccci_recovery_work);
@@ -4380,26 +4560,26 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 		port->misc.name = port->name;
 		port->misc.fops = &ccci_port_fops;
 		port->misc.parent = dev;
-		ret = misc_register(&port->misc);
+	}
+	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++) {
+		ret = misc_register(&ccci->ports[i].misc);
 		if (ret) {
-			while (--i >= 0)
-				misc_deregister(&ccci->ports[i].misc);
+			ccci_teardown(ccci);
 			return ret;
 		}
+		ccci->num_ports = i + 1;
 	}
 
 	ret = ccci_net_init(ccci);
 	if (ret) {
-		for (i = 0; i < ARRAY_SIZE(ccci->ports); i++)
-			misc_deregister(&ccci->ports[i].misc);
+		ccci_teardown(ccci);
 		return dev_err_probe(dev, ret, "failed to set up the network interfaces\n");
 	}
+	ccci->net_initialized = true;
 
 	ret = ccci_aux_init(ccci);
 	if (ret) {
-		for (i = 0; i < ARRAY_SIZE(ccci->ports); i++)
-			misc_deregister(&ccci->ports[i].misc);
-		ccci_net_exit(ccci);
+		ccci_teardown(ccci);
 		return ret;
 	}
 
@@ -4414,31 +4594,8 @@ static int mtk_ccci_probe(struct platform_device *pdev)
 static void mtk_ccci_remove(struct platform_device *pdev)
 {
 	struct mtk_ccci *ccci = platform_get_drvdata(pdev);
-	int i;
 
-	WRITE_ONCE(ccci->removed, true);
-
-	mutex_lock(&ccci->lock);
-	if (ccci->irqs_on || ccci->modem_powered || ccci->dpmaif_up)
-		ccci_stop_locked(ccci);
-	mutex_unlock(&ccci->lock);
-
-	ccci_irqs(ccci, false);
-	ccci_wdt_irq_enable(ccci, false);
-	cancel_work_sync(&ccci->rx_work);
-	cancel_work_sync(&ccci->recovery_work);
-
-	for (i = 0; i < ARRAY_SIZE(ccci->ports); i++) {
-		misc_deregister(&ccci->ports[i].misc);
-		skb_queue_purge(&ccci->ports[i].rx_list);
-		wake_up_interruptible_all(&ccci->ports[i].rx_wq);
-	}
-	ccci_aux_cleanup(ccci);
-	wake_up_all(&ccci->state_wq);
-	ccci_net_exit(ccci);
-
-	if (!atomic_dec_and_test(&ccci->open_count))
-		wait_for_completion(&ccci->all_closed);
+	ccci_teardown(ccci);
 }
 
 static int ccci_ccb_open(struct inode *inode, struct file *file)
@@ -4468,10 +4625,13 @@ static long ccci_ccb_ioctl(struct file *file, unsigned int cmd,
 	struct miscdevice *misc = file->private_data;
 	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
 					     ccb_ctrl_misc);
+	long ret;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
-	return ccci_common_ioctl(ccci, cmd, arg);
+	ret = ccci_common_ioctl(ccci, cmd, arg);
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static int ccci_ccb_mmap(struct file *file, struct vm_area_struct *vma)
@@ -4482,15 +4642,21 @@ static int ccci_ccb_mmap(struct file *file, struct vm_area_struct *vma)
 	phys_addr_t phys;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	u32 ccb_size;
+	int ret;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
 	if (!ccci_ccb_smem(ccci, &phys, &ccb_size) || vma->vm_pgoff || !size ||
-	    size > PAGE_ALIGN(ccb_size) || !IS_ALIGNED(phys, PAGE_SIZE))
-		return -EINVAL;
+	    size > PAGE_ALIGN(ccb_size) || !IS_ALIGNED(phys, PAGE_SIZE)) {
+		ret = -EINVAL;
+		goto out;
+	}
 	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-	return remap_pfn_range(vma, vma->vm_start, PHYS_PFN(phys), size,
-			       vma->vm_page_prot);
+	ret = remap_pfn_range(vma, vma->vm_start, PHYS_PFN(phys), size,
+			      vma->vm_page_prot);
+out:
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static const struct file_operations ccci_ccb_fops = {
@@ -4531,13 +4697,16 @@ static ssize_t ccci_md_sta_read(struct file *file, char __user *buf,
 	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
 					     md_sta_misc);
 	char tmp[16];
+	ssize_t ret;
 	int len;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
 	len = scnprintf(tmp, sizeof(tmp), "md1:%d\n",
 			READ_ONCE(ccci->state) == MD_STATE_READY ? 4 : 0);
-	return simple_read_from_buffer(buf, count, ppos, tmp, len);
+	ret = simple_read_from_buffer(buf, count, ppos, tmp, len);
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static long ccci_md_sta_ioctl(struct file *file, unsigned int cmd,
@@ -4546,10 +4715,13 @@ static long ccci_md_sta_ioctl(struct file *file, unsigned int cmd,
 	struct miscdevice *misc = file->private_data;
 	struct mtk_ccci *ccci = container_of(misc, struct mtk_ccci,
 					     md_sta_misc);
+	long ret;
 
-	if (READ_ONCE(ccci->removed))
+	if (!ccci_op_begin(ccci))
 		return -ENODEV;
-	return ccci_common_ioctl(ccci, cmd, arg);
+	ret = ccci_common_ioctl(ccci, cmd, arg);
+	ccci_op_end(ccci);
+	return ret;
 }
 
 static const struct file_operations ccci_md_sta_fops = {

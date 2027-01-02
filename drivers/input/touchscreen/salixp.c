@@ -13,10 +13,12 @@
  * framebuffer read (opcode 0xa7), a FIFO read (opcode 0x87), and one scan
  * command (0xa0 0x00 0xff). It also toggles the reset GPIO once, after the
  * system-info read. It never sends opcode 0xfa, a flash or config write, a
- * system or load command, or the setScanMode preamble. It does not request
- * the interrupt. Attention is level low. After reset is released the line
- * falls and stays low, so a level interrupt would storm before any
- * firmware handshake.
+ * system or load command, or the setScanMode preamble. Attention is level
+ * low. After reset is released the line falls and stays low, so a level
+ * interrupt would storm before any firmware handshake: SALIXP requests it
+ * only after the scan echo, as stock enables it only after sense on
+ * (fts.c fts_interrupt_install, then fts_enableInterrupt, a host-side
+ * mask: stock never writes the controller's IER). ALIX polls the FIFO.
  *
  * Hardware register read, SPI: opcode 0xfb, then the 32-bit address in
  * big-endian, then a one-byte dummy, then the payload. Chip id is at
@@ -50,9 +52,11 @@
 #include <linux/input/mt.h>
 #include <linux/workqueue.h>
 #include <linux/input/touchscreen.h>
+#include <linux/interrupt.h>
 #include <linux/ktime.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
@@ -103,6 +107,7 @@
 #define SALIXP_ECHO_MS		2500
 #define SALIXP_TOUCH_POLL_MS	10
 #define SALIXP_TOUCH_LOG_MAX	8
+#define SALIXP_EMPTY_IRQ_MAX	100
 #define SALIXP_CS_DELAY_US	10
 #define SALIXP_VDD_DELAY_US	1000
 #define SALIXP_AVDD_DELAY_US	15000
@@ -118,6 +123,7 @@ struct salixp_info {
 	u8 id[2];
 	const char *name;
 	bool bus_handshake;
+	bool attention;
 };
 
 struct salixp {
@@ -127,6 +133,10 @@ struct salixp {
 	struct input_dev *input;
 	struct touchscreen_properties prop;
 	struct delayed_work poll_work;
+	/* guards irq_active against the fallback to polling */
+	struct mutex lock;
+	bool irq_active;
+	unsigned int empty_irqs;
 	unsigned int touch_logged;
 	u32 max_x;
 	u32 max_y;
@@ -145,6 +155,7 @@ struct salixp {
 static const struct salixp_info salixp_info = {
 	.id = { 0x36, 0x40 },
 	.name = "SALIXP Touchscreen",
+	.attention = true,
 };
 
 static const struct salixp_info alix_info = {
@@ -548,8 +559,7 @@ static int salixp_sense_on(struct salixp *ts)
  * One FIFO report from the felix ftm5 driver. The slot is the high
  * nibble of event[1]. X and Y are packed in event[2..4]. Pressure is
  * event[5]. Enter, motion, and leave are compared after masking the
- * size bits in event[0]. The poll below calls this. The driver
- * does not request attention.
+ * size bits in event[0]. The attention handler and the poll call this.
  */
 static void salixp_report_event(struct salixp *ts, const u8 *event)
 {
@@ -594,15 +604,9 @@ static bool salixp_touch_event(u8 id)
 	       type == SALIXP_EVT_LEAVE;
 }
 
-/*
- * Read the FIFO on a timer. A touch report is the same 8-byte read as
- * the CX poll. This does not request the interrupt. disable on remove
- * stops a reschedule.
- */
-static void salixp_poll_work(struct work_struct *work)
+/* Read and report FIFO events until it is empty. */
+static int salixp_drain(struct salixp *ts, unsigned int *count)
 {
-	struct salixp *ts = container_of(to_delayed_work(work), struct salixp,
-					 poll_work);
 	struct device *dev = &ts->spi->dev;
 	u8 event[SALIXP_EVT_SIZE];
 	unsigned int n = 0;
@@ -610,10 +614,8 @@ static void salixp_poll_work(struct work_struct *work)
 
 	do {
 		ret = salixp_read_fifo(ts, event);
-		if (ret) {
-			dev_err(dev, "touch poll read failed: %d\n", ret);
-			return;
-		}
+		if (ret)
+			return ret;
 
 		if (event[0] == SALIXP_EVT_EMPTY ||
 		    event[0] == SALIXP_EVT_NO_RESP)
@@ -636,8 +638,61 @@ static void salixp_poll_work(struct work_struct *work)
 		salixp_report_event(ts, event);
 	} while (n < SALIXP_POLL_MAX_EVT);
 
+	*count = n;
+	return 0;
+}
+
+/* disable on remove stops a reschedule */
+static void salixp_poll_work(struct work_struct *work)
+{
+	struct salixp *ts = container_of(to_delayed_work(work), struct salixp,
+					 poll_work);
+	unsigned int n;
+	int ret;
+
+	ret = salixp_drain(ts, &n);
+	if (ret) {
+		dev_err(&ts->spi->dev, "touch poll read failed: %d\n", ret);
+		return;
+	}
+
 	queue_delayed_work(system_freezable_wq, &ts->poll_work,
 			   msecs_to_jiffies(SALIXP_TOUCH_POLL_MS));
+}
+
+/*
+ * A line that stays low with nothing in the FIFO would storm: mask it and
+ * poll instead.
+ */
+static irqreturn_t salixp_irq(int irq, void *data)
+{
+	struct salixp *ts = data;
+	struct device *dev = &ts->spi->dev;
+	unsigned int n;
+	int ret;
+
+	ret = salixp_drain(ts, &n);
+	if (ret) {
+		dev_err_ratelimited(dev, "touch read failed: %d\n", ret);
+		return IRQ_HANDLED;
+	}
+
+	if (n) {
+		ts->empty_irqs = 0;
+		return IRQ_HANDLED;
+	}
+	if (++ts->empty_irqs < SALIXP_EMPTY_IRQ_MAX)
+		return IRQ_HANDLED;
+
+	guard(mutex)(&ts->lock);
+	if (ts->irq_active) {
+		dev_warn(dev, "attention stays low with an empty FIFO, polling instead\n");
+		disable_irq_nosync(irq);
+		ts->irq_active = false;
+		queue_delayed_work(system_freezable_wq, &ts->poll_work, 0);
+	}
+
+	return IRQ_HANDLED;
 }
 
 static void salixp_stop_poll(void *data)
@@ -647,16 +702,30 @@ static void salixp_stop_poll(void *data)
 	disable_delayed_work_sync(&ts->poll_work);
 }
 
-static int salixp_start_poll(struct salixp *ts)
+static int salixp_start_reports(struct salixp *ts)
 {
+	struct device *dev = &ts->spi->dev;
 	int ret;
 
 	INIT_DELAYED_WORK(&ts->poll_work, salixp_poll_work);
-	ret = devm_add_action_or_reset(&ts->spi->dev, salixp_stop_poll, ts);
+	ret = devm_add_action_or_reset(dev, salixp_stop_poll, ts);
 	if (ret)
 		return ret;
 
-	queue_delayed_work(system_freezable_wq, &ts->poll_work, 0);
+	if (!ts->info->attention || ts->spi->irq <= 0) {
+		queue_delayed_work(system_freezable_wq, &ts->poll_work, 0);
+		return 0;
+	}
+
+	/* after the poll's action, so the irq is freed before it stops */
+	ret = devm_request_threaded_irq(dev, ts->spi->irq, NULL, salixp_irq,
+					IRQF_ONESHOT | IRQF_NO_AUTOEN,
+					dev_name(dev), ts);
+	if (ret)
+		return dev_err_probe(dev, ret, "requesting attention\n");
+
+	ts->irq_active = true;
+	enable_irq(ts->spi->irq);
 	return 0;
 }
 
@@ -664,8 +733,15 @@ static int salixp_suspend(struct device *dev)
 {
 	struct salixp *ts = spi_get_drvdata(to_spi_device(dev));
 
-	if (ts->input)
-		disable_delayed_work_sync(&ts->poll_work);
+	if (!ts->input)
+		return 0;
+
+	scoped_guard(mutex, &ts->lock)
+		if (ts->irq_active)
+			disable_irq_nosync(ts->spi->irq);
+	if (ts->spi->irq > 0)
+		synchronize_irq(ts->spi->irq);
+	disable_delayed_work_sync(&ts->poll_work);
 	return 0;
 }
 
@@ -673,10 +749,15 @@ static int salixp_resume(struct device *dev)
 {
 	struct salixp *ts = spi_get_drvdata(to_spi_device(dev));
 
-	if (ts->input) {
-		enable_delayed_work(&ts->poll_work);
+	if (!ts->input)
+		return 0;
+
+	enable_delayed_work(&ts->poll_work);
+	guard(mutex)(&ts->lock);
+	if (ts->irq_active)
+		enable_irq(ts->spi->irq);
+	else
 		queue_delayed_work(system_freezable_wq, &ts->poll_work, 0);
-	}
 	return 0;
 }
 
@@ -743,6 +824,10 @@ static int salixp_probe(struct spi_device *spi)
 	ts->info = info;
 	spi_set_drvdata(spi, ts);
 
+	ret = devm_mutex_init(dev, &ts->lock);
+	if (ret)
+		return ret;
+
 	if (info->bus_handshake) {
 		ret = alix_request_bus(dev);
 		if (ret)
@@ -807,7 +892,7 @@ static int salixp_probe(struct spi_device *spi)
 			ret = salixp_register_input(ts);
 			if (ret)
 				return ret;
-			return salixp_start_poll(ts);
+			return salixp_start_reports(ts);
 		}
 		msleep(SALIXP_ID_INTERVAL_MS);
 	} while (ktime_before(ktime_get(), deadline));

@@ -1252,6 +1252,20 @@ config TOUCHSCREEN_STMFTS
 	  To compile this driver as a module, choose M here: the
 	  module will be called stmfts.
 
+config TOUCHSCREEN_ST_FST2
+	tristate "STMicroelectronics FST2 SPI touchscreen"
+	depends on SPI
+	# calls into the panel code, so it cannot be built in with DRM=m
+	depends on DRM || !DRM
+	help
+	  Say Y here for the STMicroelectronics FingerTip FST2 touch
+	  controller over SPI, the Google Pixel Fold's inner touchscreen.
+	  The driver runs the firmware the controller holds and never
+	  writes its flash.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called st-fst2.
+
 config TOUCHSCREEN_SALIXP
 	tristate "STMicroelectronics SALIXP SPI touchscreen"
 	depends on SPI

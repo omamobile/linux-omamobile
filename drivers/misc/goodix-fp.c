@@ -15,9 +15,9 @@
  *    the clock and power ioctls are accepted and ignored, as in the vendor
  *    drivers on these phones),
  *  - a netlink socket on the per-compatible protocol (25 for goodix,g7-udfps,
- *    30 for goodix,goodix-fp, overridable with the DT netlink-event property)
- *    that sends a one-byte GF_NET_EVENT_IRQ message to the last privileged
- *    process that wrote to it, for every rising edge of the sensor interrupt,
+ *    30 for goodix,goodix-fp) that sends a one-byte GF_NET_EVENT_IRQ message
+ *    to the last privileged process that wrote to it, for every rising edge
+ *    of the sensor interrupt,
  *  - a "goodix_fingerprint" input device for the key events the HAL injects.
  *
  * Unlike the vendor driver, the supply is switched here: it is enabled on the
@@ -58,7 +58,6 @@
 /* Netlink protocol the HAL binds to (unused by mainline), per board. */
 #define GFP_NETLINK_PROTO		25	/* Pixel 7 Pro */
 #define GFP_NETLINK_PROTO_GOODIX_FP	30	/* MT6878 oulu GF9578 */
-#define GFP_NETLINK_MAX			31
 #define GFP_NET_EVENT_IRQ		1
 #define GFP_NETLINK_MSG_SIZE		32
 
@@ -476,7 +475,6 @@ static int gfp_probe(struct platform_device *pdev)
 	struct netlink_kernel_cfg nl_cfg = { .input = gfp_nl_input };
 	const struct gfp_match_data *data;
 	struct device *dev = &pdev->dev;
-	u32 netlink_proto;
 	struct gfp *gfp;
 	unsigned int i;
 	int ret;
@@ -488,17 +486,11 @@ static int gfp_probe(struct platform_device *pdev)
 	if (gfp_dev)
 		return dev_err_probe(dev, -EBUSY, "only one sensor is supported\n");
 
-	netlink_proto = data->netlink_proto;
-	device_property_read_u32(dev, "netlink-event", &netlink_proto);
-	if (netlink_proto == 0 || netlink_proto > GFP_NETLINK_MAX)
-		return dev_err_probe(dev, -EINVAL, "invalid netlink-event %u\n",
-				     netlink_proto);
-
 	gfp = kzalloc_obj(*gfp);
 	if (!gfp)
 		return -ENOMEM;
 	gfp->dev = dev;
-	gfp->netlink_proto = netlink_proto;
+	gfp->netlink_proto = data->netlink_proto;
 	gfp->get_fw_info = data->get_fw_info;
 	mutex_init(&gfp->lock);
 	refcount_set(&gfp->refs, 1);

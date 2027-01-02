@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/regulator/renesas,isl98608.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Renesas ISL98608 display bias regulator
+
+maintainers:
+  - Pliskin Industrie <pliskin-industrie@users.noreply.github.com>
+
+description:
+  The ISL98608 is a display bias converter that supplies the positive (AVDD) and
+  negative (AVEE) rails of an LCD panel from a single inductor. Both rails are
+  controlled by one enable pin and their voltages must be programmed over I2C
+  after the device is enabled.
+
+properties:
+  compatible:
+    const: renesas,isl98608
+
+  reg:
+    maxItems: 1
+
+  enable-gpios:
+    maxItems: 1
+    description: GPIO controlling the EN pin
+
+  regulators:
+    type: object
+    additionalProperties: false
+
+    properties:
+      vp:
+        type: object
+        $ref: regulator.yaml#
+        unevaluatedProperties: false
+        description: Positive bias rail (AVDD)
+
+      vn:
+        type: object
+        $ref: regulator.yaml#
+        unevaluatedProperties: false
+        description: Negative bias rail (AVEE)
+
+    required:
+      - vp
+      - vn
+
+required:
+  - compatible
+  - reg
+  - enable-gpios
+  - regulators
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        regulator@29 {
+            compatible = "renesas,isl98608";
+            reg = <0x29>;
+            enable-gpios = <&tlmm 55 GPIO_ACTIVE_HIGH>;
+
+            regulators {
+                vp {
+                    regulator-name = "lcd_avdd";
+                    regulator-min-microvolt = <5500000>;
+                    regulator-max-microvolt = <5500000>;
+                };
+
+                vn {
+                    regulator-name = "lcd_avee";
+                    regulator-min-microvolt = <5500000>;
+                    regulator-max-microvolt = <5500000>;
+                };
+            };
+        };
+    };

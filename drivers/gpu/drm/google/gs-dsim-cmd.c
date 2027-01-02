@@ -133,6 +133,14 @@ static const struct gs_dsim_rate gs_dsim_rates[][2] = {
 		{ .hz = 60, .underrun = 0x2235, .te_ctrl1 = 0x34c53c1e },
 		{ .hz = 120, .underrun = 0x06a7, .te_ctrl1 = 0x1a621e0f },
 	},
+	/*
+	 * Pixel Fold inner panel, ANA6707: ABL's 60 Hz pair. No 120 Hz yet:
+	 * with TE_CTRL1 halved and the panel switched, DECON still sent 60
+	 * frames a second.
+	 */
+	{
+		{ .hz = 60, .underrun = 0x02bf, .te_ctrl1 = 0x31603840 },
+	},
 };
 
 struct gs_dsim {
@@ -705,7 +713,8 @@ static int gs_dsim_probe(struct platform_device *pdev)
 	te_ctrl1 = readl(dsim->regs + DSIM_CMD_TE_CTRL1);
 	for (i = 0; i < ARRAY_SIZE(gs_dsim_rates); i++)
 		for (j = 0; j < ARRAY_SIZE(gs_dsim_rates[0]); j++)
-			if (gs_dsim_rates[i][j].underrun == underrun &&
+			if (gs_dsim_rates[i][j].hz &&
+			    gs_dsim_rates[i][j].underrun == underrun &&
 			    gs_dsim_rates[i][j].te_ctrl1 == te_ctrl1) {
 				dsim->rates = gs_dsim_rates[i];
 				dsim->rate = &gs_dsim_rates[i][j];

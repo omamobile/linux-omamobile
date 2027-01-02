@@ -751,7 +751,9 @@ static int tas2562_probe(struct i2c_client *client)
 	/* Register default is 0x40400000, this is closest */
 	data->volume_lvl = (ARRAY_SIZE(float_vol_db_lookup) - 1) * 2;
 
-	tas2562_parse_dt(data);
+	ret = tas2562_parse_dt(data);
+	if (ret == -EPROBE_DEFER)
+		return ret;
 
 	data->regmap = devm_regmap_init_i2c(client, &tas2562_regmap_config);
 	if (IS_ERR(data->regmap)) {

@@ -1106,6 +1106,7 @@ properties:
       - items:
           - enum:
               - microsoft,surface-duo
+              - oneplus,guacamole
               - oneplus,hotdog
               - qcom,sm8150-hdk
               - qcom,sm8150-mtp

@@ -4785,6 +4785,34 @@ static int camss_parse_endpoint_node(struct device *dev,
 }
 
 /*
+ * camss_endpoint_available - Check if an endpoint should be parsed
+ * @ep: Device endpoint to check
+ *
+ * Endpoints belonging to a disabled port, or pointing at a disabled
+ * remote device, must not be registered: the remote sub-device will
+ * never probe, leaving the notifier permanently incomplete.
+ *
+ * Return true if the endpoint is available, false otherwise.
+ */
+static bool camss_endpoint_available(struct fwnode_handle *ep)
+{
+	struct fwnode_handle *port, *remote;
+	bool available;
+
+	port = fwnode_get_parent(ep);
+	available = fwnode_device_is_available(port);
+	fwnode_handle_put(port);
+	if (!available)
+		return false;
+
+	remote = fwnode_graph_get_remote_port_parent(ep);
+	available = fwnode_device_is_available(remote);
+	fwnode_handle_put(remote);
+
+	return available;
+}
+
+/*
  * camss_parse_ports - Parse ports node
  * @dev: CAMSS device
  *
@@ -4798,6 +4826,15 @@ static int camss_parse_ports(struct camss *camss)
 
 	fwnode_graph_for_each_endpoint(fwnode, ep) {
 		struct camss_async_subdev *csd;
+
+		/*
+		 * Skip unavailable endpoints before registering them
+		 * with the notifier. The iterator drops the reference
+		 * to @ep when advancing, so a bare continue here does
+		 * not leak it.
+		 */
+		if (!camss_endpoint_available(ep))
+			continue;
 
 		csd = v4l2_async_nf_add_fwnode_remote(&camss->notifier, ep,
 						      typeof(*csd));

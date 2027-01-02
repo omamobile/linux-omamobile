@@ -91,6 +91,20 @@ config PHY_ECONET_PCIE
 	  callback for PCIe GEN1 and GEN2 ports. This PHY is found on
 	  EcoNet SoCs including EN751221 and EN7528.
 
+config PHY_GOOGLE_MALIBU_CDPHY
+	tristate "Google Malibu display C/D-PHY"
+	depends on OF && (ARM64 || COMPILE_TEST)
+	depends on COMMON_CLK
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	select REGMAP_MMIO
+	help
+	  Enable this to support the Synopsys DesignWare MIPI C/D-PHY that
+	  drives the display of phones with the Google Tensor G6 (Malibu).
+	  Only D-PHY mode is supported.
+	  To compile this driver as a module, choose M here: the module will
+	  be called phy-google-malibu-cdphy.
+
 config PHY_GOOGLE_USB
 	tristate "Google Tensor SoC USB PHY driver"
 	select GENERIC_PHY

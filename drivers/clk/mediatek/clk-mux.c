@@ -348,6 +348,13 @@ int mtk_clk_register_muxes(struct device *dev,
 	for (i = 0; i < num; i++) {
 		const struct mtk_mux *mux = &muxes[i];
 
+		if (mux->id >= clk_data->num) {
+			pr_err("%pOF: clock %s has invalid ID %u (num %u)\n",
+			       node, mux->name, mux->id, clk_data->num);
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
+
 		if (!IS_ERR_OR_NULL(clk_data->hws[mux->id])) {
 			pr_warn("%pOF: Trying to register duplicate clock ID: %d\n",
 				node, mux->id);
@@ -371,7 +378,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_mux *mux = &muxes[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mux->id]))
+		if (mux->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mux->id]))
 			continue;
 
 		mtk_clk_unregister_mux(clk_data->hws[mux->id]);
@@ -393,7 +401,8 @@ void mtk_clk_unregister_muxes(const struct mtk_mux *muxes, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_mux *mux = &muxes[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mux->id]))
+		if (mux->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mux->id]))
 			continue;
 
 		mtk_clk_unregister_mux(clk_data->hws[mux->id]);

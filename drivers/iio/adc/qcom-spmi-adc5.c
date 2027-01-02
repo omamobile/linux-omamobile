@@ -466,6 +466,18 @@ static int adc5_read_raw(struct iio_dev *indio_dev,
 			 struct iio_chan_spec const *chan, int *val, int *val2,
 			 long mask)
 {
+	struct adc5_chip *adc = iio_priv(indio_dev);
+	struct adc5_channel_prop *prop = &adc->chan_props[chan->address];
+	u16 adc_code_volt, adc_code_cur;
+	int ret;
+
+	if (mask == IIO_CHAN_INFO_RAW) {
+		ret = adc5_do_conversion(adc, prop, chan, &adc_code_volt, &adc_code_cur);
+		if (ret)
+			return ret;
+		*val = adc_code_volt;
+		return IIO_VAL_INT;
+	}
 	return adc_read_raw_common(indio_dev, chan, val, val2,
 				mask, adc5_do_conversion);
 }
@@ -511,6 +523,11 @@ struct adc5_channels {
 		BIT(IIO_CHAN_INFO_PROCESSED),				\
 		_pre, _scale)						\
 
+#define ADC5_CHAN_TEMP_RAW(_dname, _pre, _scale)			\
+	ADC5_CHAN(_dname, IIO_TEMP,				\
+		BIT(IIO_CHAN_INFO_PROCESSED) | BIT(IIO_CHAN_INFO_RAW), \
+		_pre, _scale)						\
+
 #define ADC5_CHAN_VOLT(_dname, _pre, _scale)				\
 	ADC5_CHAN(_dname, IIO_VOLTAGE,					\
 		  BIT(IIO_CHAN_INFO_PROCESSED),				\
@@ -548,7 +565,7 @@ static const struct adc5_channels adc5_chans_pmic[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
 	[ADC5_AMUX_THM2_100K_PU] = ADC5_CHAN_TEMP("amux_thm2_100k_pu", 0,
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
-	[ADC5_AMUX_THM3_100K_PU] = ADC5_CHAN_TEMP("amux_thm3_100k_pu", 0,
+	[ADC5_AMUX_THM3_100K_PU] = ADC5_CHAN_TEMP_RAW("amux_thm3_100k_pu", 0,
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
 	[ADC5_AMUX_THM2]	= ADC5_CHAN_TEMP("amux_thm2", 0,
 					SCALE_HW_CALIB_PM5_SMB_TEMP)
@@ -614,7 +631,7 @@ static const struct adc5_channels adc5_chans_rev2[ADC5_MAX_CHANNEL] = {
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
 	[ADC5_AMUX_THM2_100K_PU] = ADC5_CHAN_TEMP("amux_thm2_100k_pu", 0,
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
-	[ADC5_AMUX_THM3_100K_PU] = ADC5_CHAN_TEMP("amux_thm3_100k_pu", 0,
+	[ADC5_AMUX_THM3_100K_PU] = ADC5_CHAN_TEMP_RAW("amux_thm3_100k_pu", 0,
 					SCALE_HW_CALIB_THERM_100K_PULLUP)
 	[ADC5_AMUX_THM4_100K_PU] = ADC5_CHAN_TEMP("amux_thm4_100k_pu", 0,
 					SCALE_HW_CALIB_THERM_100K_PULLUP)

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/siliconmitus,sm5714-fg.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Silicon Mitus SM5714 fuel gauge
+
+maintainers:
+  - map220v <map220v300@gmail.com>
+
+description: |
+  The gauge SRAM temperature sensor is distinct from an external battery
+  thermistor. Optional battery temperature uses a board-calibrated raw IIO
+  input. The SRAM temperature must not be substituted for that input.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: siliconmitus,sm5714-fg
+
+  reg:
+    maxItems: 1
+
+  monitored-battery: true
+
+  io-channels:
+    maxItems: 1
+
+  io-channel-names:
+    const: battery-temperature
+
+  siliconmitus,battery-temperature-table:
+    $ref: /schemas/types.yaml#/definitions/int32-matrix
+    description: |
+      Pairs of raw ADC code and battery temperature in tenths of a degree C.
+      ADC codes must increase strictly and temperatures decrease strictly.
+      Codes outside this calibrated table are reported as errors.
+    minItems: 2
+    maxItems: 64
+    items:
+      items:
+        - minimum: 0
+          maximum: 65535
+        - description: Battery temperature in tenths of a degree C
+
+required:
+  - compatible
+  - reg
+
+dependencies:
+  io-channels:
+    - io-channel-names
+    - siliconmitus,battery-temperature-table
+  io-channel-names:
+    - io-channels
+    - siliconmitus,battery-temperature-table
+  siliconmitus,battery-temperature-table:
+    - io-channels
+    - io-channel-names
+
+unevaluatedProperties: false

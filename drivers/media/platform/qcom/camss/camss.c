@@ -1068,7 +1068,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen", .init_load_uA = 0 }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy0", "csiphy0_timer" },
@@ -1089,7 +1090,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen", .init_load_uA = 0 }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy1", "csiphy1_timer" },
@@ -1110,7 +1112,8 @@ static const struct camss_subdev_resources csiphy_res_670[] = {
 	{
 		.regulators = {
 			{ .supply = "vdda-phy", .init_load_uA = 42800 },
-			{ .supply = "vdda-pll", .init_load_uA = 13900 }
+			{ .supply = "vdda-pll", .init_load_uA = 13900 },
+			{ .supply = "refgen", .init_load_uA = 0 }
 		},
 		.clock = { "soc_ahb", "cpas_ahb",
 			   "csiphy2", "csiphy2_timer" },
@@ -1136,7 +1139,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe0_cphy_rx", "csi0" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid0" },
@@ -1155,7 +1158,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe1_cphy_rx", "csi1" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid1" },
@@ -1174,7 +1177,7 @@ static const struct camss_subdev_resources csid_res_670[] = {
 			   "vfe_lite_cphy_rx", "csi2" },
 		.clock_rate = { { 0 },
 				{ 0 },
-				{ 100000000, 320000000, 404000000, 480000000, 600000000 },
+				{ 0 },
 				{ 384000000 },
 				{ 19200000, 75000000, 384000000, 538666667 } },
 		.reg = { "csid2" },

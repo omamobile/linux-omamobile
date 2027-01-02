@@ -12,6 +12,7 @@
 
 #include <linux/clk.h>
 #include <linux/spinlock_types.h>
+#include <linux/workqueue.h>
 #include <media/media-entity.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-subdev.h>
@@ -62,6 +63,9 @@ struct vfe_output {
 
 	struct camss_buffer *buf[2];
 	struct camss_buffer *last_buffer;
+	struct camss_buffer scratch;
+	void *scratch_cookie;
+	size_t scratch_size;
 	struct list_head pending_bufs;
 
 	unsigned int drop_update_idx;
@@ -163,6 +167,10 @@ struct vfe_device {
 	struct vfe_line line[VFE_LINE_NUM_MAX];
 	u32 reg_update;
 	u8 was_streaming;
+	struct work_struct recover_work;
+	bool recovering;		/* protected by output_lock */
+	unsigned int missed[VFE_LINE_NUM_MAX];
+	unsigned int recoveries;	/* in a row, protected by output_lock */
 	const struct vfe_subdev_resources *res;
 	const struct vfe_hw_ops_gen1 *ops_gen1;
 	struct vfe_isr_ops isr_ops;

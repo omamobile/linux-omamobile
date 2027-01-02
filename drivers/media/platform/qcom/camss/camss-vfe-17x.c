@@ -65,9 +65,11 @@
 #define		STATUS_0_RDI_REG_UPDATE(n)		BIT((n) + 5)
 #define		STATUS_0_IMAGE_MASTER_PING_PONG(n)	BIT((n) + 8)
 #define		STATUS_0_IMAGE_COMPOSITE_DONE(n)	BIT((n) + 25)
+#define		STATUS_0_RDI_SOF(n)			BIT((n) + 27)
 #define		STATUS_0_RESET_ACK			BIT(31)
 
 #define VFE_IRQ_STATUS_1				(0x070)
+#define		STATUS_1_RDI_OVERFLOW(n)		BIT((n) + 2)
 #define		STATUS_1_VIOLATION			BIT(7)
 #define		STATUS_1_BUS_BDG_HALT_ACK		BIT(8)
 #define		STATUS_1_RDI_SOF(n)			BIT((n) + 27)
@@ -241,10 +243,14 @@ static void vfe_wm_start(struct vfe_device *vfe, u8 wm, struct vfe_line *line)
 	val = WM_STRIDE_DEFAULT_STRIDE;
 	writel_relaxed(val, vfe->base + VFE_BUS_WM_STRIDE(wm));
 
-	/* Enable WM */
-	val = 1 << WM_CFG_EN |
-	      MODE_MIPI_RAW << WM_CFG_MODE;
-	writel_relaxed(val, vfe->base + VFE_BUS_WM_CFG(wm));
+	/* No dropped frames, one IRQ per frame */
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_FRAMEDROP_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_FRAMEDROP_PATTERN(wm));
+	writel_relaxed(0, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PERIOD(wm));
+	writel_relaxed(1, vfe->base + VFE_BUS_WM_IRQ_SUBSAMPLE_PATTERN(wm));
+
+	/* Ensure WM configuration completes before buffer enqueue */
+	wmb();
 }
 
 static void vfe_wm_stop(struct vfe_device *vfe, u8 wm)
@@ -262,6 +268,10 @@ static void vfe_wm_update(struct vfe_device *vfe, u8 wm, u32 addr,
 
 	writel_relaxed(addr, vfe->base + VFE_BUS_WM_IMAGE_ADDR(wm));
 	writel_relaxed(stride * pix->height, vfe->base + VFE_BUS_WM_FRAME_INC(wm));
+	/* Ensure IMAGE_ADDR and FRAME_INC land before enabling WM_CFG */
+	wmb();
+	writel_relaxed((1 << WM_CFG_EN) | (MODE_MIPI_RAW << WM_CFG_MODE),
+		       vfe->base + VFE_BUS_WM_CFG(wm));
 }
 
 static void vfe_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
@@ -318,6 +328,111 @@ static void vfe_violation_read(struct vfe_device *vfe)
 	pr_err_ratelimited("VFE: violation = 0x%08x\n", violation);
 }
 
+/* Frames without a finished buffer before the VFE is reset */
+#define VFE_MISSED_FRAMES	3
+/* Resets in a row without a finished buffer before the streams are given up */
+#define VFE_MAX_RECOVERIES	5
+
+/*
+ * vfe_recover_work - Reset the VFE and give the write masters their buffers again
+ *
+ * When the write path of an RDI overflows, it locks up: frames keep starting,
+ * but no buffer is filled and register updates are not taken over. Only a reset
+ * of the VFE gets it going again.
+ */
+static void vfe_recover_work(struct work_struct *work)
+{
+	struct vfe_device *vfe = container_of(work, struct vfe_device, recover_work);
+	struct csid_device *csid = &vfe->camss->csid[vfe->id];
+	unsigned long flags;
+	int i, j, ret;
+	bool give_up;
+
+	mutex_lock(&vfe->stream_lock);
+
+	if (!vfe->stream_count)
+		goto unlock;
+
+	/* From here on, nobody else gives the write masters an address */
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	give_up = vfe->recoveries == VFE_MAX_RECOVERIES;
+	if (!give_up) {
+		vfe->recoveries++;
+		vfe->recovering = true;
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	if (give_up) {
+		dev_err(vfe->camss->dev, "VFE%u does not recover\n", vfe->id);
+		for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+			if (vfe->line[i].output.state == VFE_OUTPUT_ON)
+				vb2_queue_error(&vfe->line[i].video_out.vb2_q);
+		goto unlock;
+	}
+
+	/* No frame may arrive while the VFE is reset and set up */
+	if (csid->res->hw_ops->halt(csid))
+		dev_warn(vfe->camss->dev, "VFE%u: no frame boundary\n", vfe->id);
+
+	ret = vfe_reset(vfe);
+
+	/* The handler that saw the reset may still have buffers to give back */
+	synchronize_irq(vfe->irq);
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+
+	vfe->reg_update = 0;
+	vfe->recovering = false;
+	/* Also after a failed reset, so that vfe_check_missed() tries again */
+	memset(vfe->missed, 0, sizeof(vfe->missed));
+	vfe_enable_irq_common(vfe);
+
+	for (i = VFE_LINE_RDI0; !ret && i < vfe->res->line_num; i++) {
+		struct vfe_line *line = &vfe->line[i];
+		struct vfe_output *output = &line->output;
+
+		/* Also without a buffer: the next one only brings its address */
+		if (output->state != VFE_OUTPUT_ON)
+			continue;
+
+		vfe_wm_start(vfe, output->wm_idx[0], line);
+		for (j = 0; j < output->gen2.active_num && output->buf[j]; j++) {
+			vfe_wm_update(vfe, output->wm_idx[0],
+				      output->buf[j]->addr[0], line);
+			vfe_reg_update(vfe, i);
+		}
+	}
+
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+
+	csid->res->hw_ops->resume(csid);
+
+	if (!ret)
+		dev_warn_ratelimited(vfe->camss->dev,
+				     "VFE%u stopped writing, reset it\n", vfe->id);
+unlock:
+	mutex_unlock(&vfe->stream_lock);
+}
+
+static void vfe_check_missed(struct vfe_device *vfe, enum vfe_line_id id,
+			     bool sof, bool done)
+{
+	struct vfe_output *output = &vfe->line[id].output;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vfe->output_lock, flags);
+	if (done && !vfe->recovering)
+		vfe->recoveries = 0;
+	if (done || output->state != VFE_OUTPUT_ON || output->gen2.active_num <= 0 ||
+	    vfe->recovering) {
+		vfe->missed[id] = 0;
+	} else if (sof) {
+		if (++vfe->missed[id] == VFE_MISSED_FRAMES)
+			queue_work(system_freezable_wq, &vfe->recover_work);
+	}
+	spin_unlock_irqrestore(&vfe->output_lock, flags);
+}
+
 /*
  * vfe_isr - VFE module interrupt handler
  * @irq: Interrupt line
@@ -348,6 +463,15 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 	writel_relaxed(CMD_GLOBAL_CLEAR, vfe->base + VFE_IRQ_CMD);
 	writel_relaxed(1, vfe->base + VFE_BUS_IRQ_CLEAR_GLOBAL);
 
+	/* The write path of an RDI overflowed: only a reset brings it back */
+	spin_lock(&vfe->output_lock);
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+		if (status1 & STATUS_1_RDI_OVERFLOW(i) && !vfe->recovering &&
+		    vfe->line[i].output.state == VFE_OUTPUT_ON &&
+		    vfe->line[i].output.gen2.active_num > 0)
+			queue_work(system_freezable_wq, &vfe->recover_work);
+	spin_unlock(&vfe->output_lock);
+
 	if (status0 & STATUS_0_RESET_ACK)
 		vfe->isr_ops.reset_ack(vfe);
 
@@ -364,9 +488,13 @@ static irqreturn_t vfe_isr(int irq, void *dev)
 			vfe->isr_ops.comp_done(vfe, i);
 
 	for (wm = 0; wm < MSM_VFE_IMAGE_MASTERS_NUM; wm++)
-		if (status0 & BIT(9))
-			if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
-				vfe->isr_ops.wm_done(vfe, wm);
+		if (vfe_bus_status[1] & STATUS1_WM_CLIENT_BUF_DONE(wm))
+			vfe->isr_ops.wm_done(vfe, wm);
+
+	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+		vfe_check_missed(vfe, i, status0 & STATUS_0_RDI_SOF(i),
+				 vfe_bus_status[1] &
+				 STATUS1_WM_CLIENT_BUF_DONE(vfe->line[i].output.wm_idx[0]));
 
 	return IRQ_HANDLED;
 }
@@ -383,45 +511,6 @@ static int vfe_halt(struct vfe_device *vfe)
 	return 0;
 }
 
-static int vfe_get_output(struct vfe_line *line)
-{
-	struct vfe_device *vfe = to_vfe(line);
-	struct vfe_output *output;
-	unsigned long flags;
-	int wm_idx;
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	output = &line->output;
-	if (output->state > VFE_OUTPUT_RESERVED) {
-		dev_err(vfe->camss->dev, "Output is running\n");
-		goto error;
-	}
-
-	output->wm_num = 1;
-
-	wm_idx = vfe_reserve_wm(vfe, line->id);
-	if (wm_idx < 0) {
-		dev_err(vfe->camss->dev, "Can not reserve wm\n");
-		goto error_get_wm;
-	}
-	output->wm_idx[0] = wm_idx;
-
-	output->drop_update_idx = 0;
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	return 0;
-
-error_get_wm:
-	vfe_release_wm(vfe, output->wm_idx[0]);
-	output->state = VFE_OUTPUT_OFF;
-error:
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	return -EINVAL;
-}
-
 /*
  * vfe_enable - Enable streaming on VFE line
  * @line: VFE line
@@ -435,14 +524,17 @@ static int vfe_enable(struct vfe_line *line)
 
 	mutex_lock(&vfe->stream_lock);
 
-	if (!vfe->stream_count)
+	if (!vfe->stream_count) {
+		memset(vfe->missed, 0, sizeof(vfe->missed));
+		vfe->recoveries = 0;
 		vfe_enable_irq_common(vfe);
+	}
 
 	vfe->stream_count++;
 
 	mutex_unlock(&vfe->stream_lock);
 
-	ret = vfe_get_output(line);
+	ret = vfe_get_output_v2(line);
 	if (ret < 0)
 		goto error_get_output;
 
@@ -507,52 +599,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
  */
 static void vfe_isr_wm_done(struct vfe_device *vfe, u8 wm)
 {
-	struct vfe_line *line = &vfe->line[vfe->wm_output_map[wm]];
-	struct camss_buffer *ready_buf;
-	struct vfe_output *output;
-	unsigned long flags;
-	u32 index;
-	u64 ts = ktime_get_ns();
-
-	spin_lock_irqsave(&vfe->output_lock, flags);
-
-	if (vfe->wm_output_map[wm] == VFE_LINE_NONE) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Received wm done for unmapped index\n");
-		goto out_unlock;
-	}
-	output = &vfe->line[vfe->wm_output_map[wm]].output;
-
-	ready_buf = output->buf[0];
-	if (!ready_buf) {
-		dev_err_ratelimited(vfe->camss->dev,
-				    "Missing ready buf %d!\n", output->state);
-		goto out_unlock;
-	}
-
-	ready_buf->vb.vb2_buf.timestamp = ts;
-	ready_buf->vb.sequence = output->sequence++;
-
-	index = 0;
-	output->buf[0] = output->buf[1];
-	if (output->buf[0])
-		index = 1;
-
-	output->buf[index] = vfe_buf_get_pending(output);
-
-	if (output->buf[index])
-		vfe_wm_update(vfe, output->wm_idx[0], output->buf[index]->addr[0], line);
-	else
-		output->gen2.active_num--;
-
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
-
-	vb2_buffer_done(&ready_buf->vb.vb2_buf, VB2_BUF_STATE_DONE);
-
-	return;
-
-out_unlock:
-	spin_unlock_irqrestore(&vfe->output_lock, flags);
+	vfe_buf_done(vfe, wm);
 }
 
 static const struct vfe_isr_ops vfe_isr_ops_170 = {
@@ -571,6 +618,8 @@ static const struct camss_video_ops vfe_video_ops_170 = {
 
 static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 {
+	/* Once per VFE: a work item that may still be queued must not be set up again */
+	INIT_WORK(&vfe->recover_work, vfe_recover_work);
 	vfe->isr_ops = vfe_isr_ops_170;
 	vfe->video_ops = vfe_video_ops_170;
 }

@@ -160,7 +160,41 @@ pvr_geom_job_fw_cmd_init(struct pvr_job *job,
 	cmd->cmd_shared.cmn.frame_num = 0;
 	cmd->flags = convert_geom_flags(args->flags);
 	pvr_fw_object_get_fw_addr(job->hwrt->fw_obj, &cmd->cmd_shared.hwrt_data_fw_addr);
+	if (job->pvr_dev->laguna)
+		return pvr_laguna_translate_cmd_geom(job);
+
 	return 0;
+}
+
+static int pvr_laguna_frag_fw_cmd_init(struct pvr_job *job,
+				       struct drm_pvr_job *args)
+{
+	u32 process_len = args->cmd_stream_len;
+	void *stream;
+	int err;
+
+	stream = memdup_user(u64_to_user_ptr(args->cmd_stream),
+			     args->cmd_stream_len);
+	if (IS_ERR(stream))
+		return PTR_ERR(stream);
+
+	if (args->cmd_stream_len >= 2 * sizeof(u32) + sizeof(job->laguna_zls_words)) {
+		u32 hdr[2];
+
+		memcpy(hdr, stream, sizeof(hdr));
+		if (!hdr[1] && hdr[0] >= sizeof(hdr) &&
+		    hdr[0] <= args->cmd_stream_len &&
+		    args->cmd_stream_len - hdr[0] == sizeof(job->laguna_zls_words)) {
+			memcpy(job->laguna_zls_words, (u8 *)stream + hdr[0],
+			       sizeof(job->laguna_zls_words));
+			process_len = hdr[0];
+		}
+	}
+
+	err = pvr_job_process_stream(job->pvr_dev, &pvr_cmd_frag_stream,
+				     stream, process_len, job);
+	kfree(stream);
+	return err;
 }
 
 static int
@@ -182,8 +216,11 @@ pvr_frag_job_fw_cmd_init(struct pvr_job *job,
 	job->fw_ccb_cmd_type = (args->flags & DRM_PVR_SUBMIT_JOB_FRAG_CMD_PARTIAL_RENDER) ?
 			       ROGUE_FWIF_CCB_CMD_TYPE_FRAG_PR :
 			       ROGUE_FWIF_CCB_CMD_TYPE_FRAG;
-	err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_frag_stream,
-			      args->cmd_stream, args->cmd_stream_len);
+	if (job->pvr_dev->laguna)
+		err = pvr_laguna_frag_fw_cmd_init(job, args);
+	else
+		err = pvr_fw_cmd_init(job->pvr_dev, job, &pvr_cmd_frag_stream,
+				      args->cmd_stream, args->cmd_stream_len);
 	if (err)
 		return err;
 
@@ -191,6 +228,9 @@ pvr_frag_job_fw_cmd_init(struct pvr_job *job,
 	cmd->cmd_shared.cmn.frame_num = 0;
 	cmd->flags = convert_frag_flags(args->flags);
 	pvr_fw_object_get_fw_addr(job->hwrt->fw_obj, &cmd->cmd_shared.hwrt_data_fw_addr);
+	if (job->pvr_dev->laguna)
+		return pvr_laguna_translate_cmd_frag(job);
+
 	return 0;
 }
 
@@ -686,6 +726,35 @@ pvr_jobs_link_geom_frag(struct pvr_job_data *job_data, u32 *job_count)
 	return 0;
 }
 
+static void
+pvr_laguna_link_scissor_dbias(struct pvr_job_data *job_data, u32 job_count)
+{
+	for (u32 i = 0; i < job_count; i++) {
+		struct pvr_job *geom_job = job_data[i].job;
+
+		if (geom_job->type != DRM_PVR_JOB_TYPE_GEOMETRY || !geom_job->hwrt)
+			continue;
+
+		if (geom_job->paired_job) {
+			pvr_laguna_copy_frag_scissor_dbias(geom_job,
+							   geom_job->paired_job);
+			continue;
+		}
+
+		for (u32 j = i + 1; j < job_count; j++) {
+			struct pvr_job *frag_job = job_data[j].job;
+
+			if (frag_job->type == DRM_PVR_JOB_TYPE_FRAGMENT &&
+			    frag_job->ctx == geom_job->ctx &&
+			    frag_job->hwrt == geom_job->hwrt) {
+				pvr_laguna_copy_frag_scissor_dbias(geom_job,
+								   frag_job);
+				break;
+			}
+		}
+	}
+}
+
 /**
  * pvr_submit_jobs() - Submit jobs to the GPU
  * @pvr_dev: Target PowerVR device.
@@ -760,6 +829,9 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 	err = pvr_jobs_link_geom_frag(job_data, &args->jobs.count);
 	if (err)
 		goto out_exec_fini;
+
+	if (pvr_dev->laguna)
+		pvr_laguna_link_scissor_dbias(job_data, args->jobs.count);
 
 	/* Anything after that point must succeed because we start exposing job
 	 * finished fences to the outside world.

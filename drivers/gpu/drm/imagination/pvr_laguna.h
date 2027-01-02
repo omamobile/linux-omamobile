@@ -35,6 +35,7 @@ struct pvr_job;
 struct pvr_power_sequence_ops;
 struct pvr_queue;
 struct rogue_fwif_cdm_registers_cswitch;
+struct rogue_fwif_geom_registers_caswitch;
 struct rogue_fwif_kccb_cmd;
 struct tipc_chan;
 
@@ -68,6 +69,9 @@ struct tipc_chan;
 #define PVR_LAGUNA_FW_FOOTER_MAGIC		0x1BADD00DU
 #define PVR_LAGUNA_FW_FOOTER_VERSION		0U
 #define PVR_LAGUNA_FW_FOOTER_MAX_PA_RANGES	64U
+#define PVR_LAGUNA_FW_ABI_VERSION		0x21U
+#define PVR_LAGUNA_FW_DDK_MAJOR			25U
+#define PVR_LAGUNA_FW_DDK_MINOR			3U
 
 /* Trusty IPC port and TF-A EL3 SMC_OEM_GPU_CONTROL ABI. */
 #define PVR_LAGUNA_TRUSTY_GPU_PORT		"com.android.trusty.pixel_gpu"
@@ -168,6 +172,10 @@ struct pvr_laguna_data {
 	u32 fw_body_file_off;
 	u32 fw_body_size;
 	u32 fw_abi_version;
+	u16 fw_ddk_major;
+	u16 fw_ddk_minor;
+	u32 fw_ddk_build;
+	bool fw_ddk_valid;
 	u32 fw_code_alloc_size;
 	u32 fw_data_alloc_size;
 	u32 fw_rodata_alloc_size;
@@ -240,6 +248,21 @@ struct pvr_laguna_data {
 	struct pvr_laguna_tz tz;
 };
 
+/*
+ * Match the DDK 25.3 structures in pvr_laguna_fwif.h. Headers with
+ * info_version < 2 lack a DDK version, and standalone images without
+ * a Pixel footer have abi == 0.
+ */
+static inline bool pvr_laguna_fw_version_supported(bool ddk_valid, u16 ddk_major,
+						   u16 ddk_minor, u32 abi)
+{
+	if (ddk_valid && (ddk_major != PVR_LAGUNA_FW_DDK_MAJOR ||
+			  ddk_minor != PVR_LAGUNA_FW_DDK_MINOR))
+		return false;
+
+	return !abi || abi == PVR_LAGUNA_FW_ABI_VERSION;
+}
+
 extern const struct pvr_power_sequence_ops pvr_power_sequence_ops_laguna;
 
 int pvr_laguna_request_signed_firmware(struct pvr_device *pvr_dev);
@@ -273,8 +296,14 @@ void pvr_laguna_kccb_send_cmd_reserved_powered(struct pvr_device *pvr_dev,
 bool pvr_laguna_kccb_is_idle(struct pvr_device *pvr_dev);
 void pvr_laguna_fwccb_process(struct pvr_device *pvr_dev);
 void pvr_laguna_init_fw_common_context(struct pvr_queue *queue, void *fw_ctx_map);
+void pvr_laguna_copy_geom_cswitch_regs(void *fw_ctx_map,
+				       const struct rogue_fwif_geom_registers_caswitch *src);
 void pvr_laguna_copy_cdm_cswitch_regs(void *fw_ctx_map,
 				      const struct rogue_fwif_cdm_registers_cswitch *src);
 int pvr_laguna_translate_cmd_compute(struct pvr_job *job);
+int pvr_laguna_translate_cmd_geom(struct pvr_job *job);
+int pvr_laguna_translate_cmd_frag(struct pvr_job *job);
+void pvr_laguna_copy_frag_scissor_dbias(struct pvr_job *geom_job,
+					const struct pvr_job *frag_job);
 
 #endif /* PVR_LAGUNA_H */

@@ -54,6 +54,9 @@ struct pvr_free_list {
 	/** @obj: GEM object representing the free list. */
 	struct pvr_gem_object *obj;
 
+	/** @obj_offset: Byte offset of @free_list_gpu_addr within @obj. */
+	u64 obj_offset;
+
 	/** @fw_obj: FW object representing the FW-side structure. */
 	struct pvr_fw_object *fw_obj;
 

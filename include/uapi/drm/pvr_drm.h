@@ -275,6 +275,24 @@ enum drm_pvr_heap_id {
 	DRM_PVR_HEAP_VIS_TEST,
 	/** @DRM_PVR_HEAP_TRANSFER_FRAG: Transfer fragment heap. */
 	DRM_PVR_HEAP_TRANSFER_FRAG,
+	/**
+	 * @DRM_PVR_HEAP_PDS_INDIRECT: Volcanic indirect PDS shader table heap.
+	 * Present (non-zero size) only on Volcanic devices using indirect pixel
+	 * shader descriptor tables.
+	 */
+	DRM_PVR_HEAP_PDS_INDIRECT,
+	/**
+	 * @DRM_PVR_HEAP_VDM_DCE: Volcanic <32 GiB VDM/DCE control-stream heap.
+	 * Present (non-zero size) only on Volcanic devices with 35-bit DCE
+	 * handle buffer addresses.
+	 */
+	DRM_PVR_HEAP_VDM_DCE,
+	/**
+	 * @DRM_PVR_HEAP_TEXTURE_STATE: Volcanic indirect texture state heap.
+	 * Present (non-zero size) only on Volcanic devices using indirect
+	 * texture state (ISA_SMP img/smp indices into this heap).
+	 */
+	DRM_PVR_HEAP_TEXTURE_STATE,
 
 	/**
 	 * @DRM_PVR_HEAP_COUNT: The number of heaps returned by

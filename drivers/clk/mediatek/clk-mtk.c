@@ -47,6 +47,16 @@ static void mtk_init_clk_data(struct clk_hw_onecell_data *clk_data,
 		clk_data->hws[i] = ERR_PTR(-ENOENT);
 }
 
+static bool mtk_clk_id_valid(struct clk_hw_onecell_data *clk_data,
+			     unsigned int id, const char *name)
+{
+	if (id < clk_data->num)
+		return true;
+
+	pr_err("Clock %s has invalid ID %u (num %u)\n", name, id, clk_data->num);
+	return false;
+}
+
 struct clk_hw_onecell_data *mtk_devm_alloc_clk_data(struct device *dev,
 						    unsigned int clk_num)
 {
@@ -95,6 +105,11 @@ int mtk_clk_register_fixed_clks(const struct mtk_fixed_clk *clks, int num,
 	for (i = 0; i < num; i++) {
 		const struct mtk_fixed_clk *rc = &clks[i];
 
+		if (!mtk_clk_id_valid(clk_data, rc->id, rc->name)) {
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
+
 		if (!IS_ERR_OR_NULL(clk_data->hws[rc->id])) {
 			pr_warn("Trying to register duplicate clock ID: %d\n", rc->id);
 			continue;
@@ -118,7 +133,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_fixed_clk *rc = &clks[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[rc->id]))
+		if (rc->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[rc->id]))
 			continue;
 
 		clk_hw_unregister_fixed_rate(clk_data->hws[rc->id]);
@@ -140,7 +156,8 @@ void mtk_clk_unregister_fixed_clks(const struct mtk_fixed_clk *clks, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_fixed_clk *rc = &clks[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[rc->id]))
+		if (rc->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[rc->id]))
 			continue;
 
 		clk_hw_unregister_fixed_rate(clk_data->hws[rc->id]);
@@ -160,6 +177,11 @@ int mtk_clk_register_factors(const struct mtk_fixed_factor *clks, int num,
 
 	for (i = 0; i < num; i++) {
 		const struct mtk_fixed_factor *ff = &clks[i];
+
+		if (!mtk_clk_id_valid(clk_data, ff->id, ff->name)) {
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
 
 		if (!IS_ERR_OR_NULL(clk_data->hws[ff->id])) {
 			pr_warn("Trying to register duplicate clock ID: %d\n", ff->id);
@@ -184,7 +206,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_fixed_factor *ff = &clks[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[ff->id]))
+		if (ff->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[ff->id]))
 			continue;
 
 		clk_hw_unregister_fixed_factor(clk_data->hws[ff->id]);
@@ -206,7 +229,8 @@ void mtk_clk_unregister_factors(const struct mtk_fixed_factor *clks, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_fixed_factor *ff = &clks[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[ff->id]))
+		if (ff->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[ff->id]))
 			continue;
 
 		clk_hw_unregister_fixed_factor(clk_data->hws[ff->id]);
@@ -340,6 +364,11 @@ int mtk_clk_register_composites(struct device *dev,
 	for (i = 0; i < num; i++) {
 		const struct mtk_composite *mc = &mcs[i];
 
+		if (!mtk_clk_id_valid(clk_data, mc->id, mc->name)) {
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
+
 		if (!IS_ERR_OR_NULL(clk_data->hws[mc->id])) {
 			pr_warn("Trying to register duplicate clock ID: %d\n",
 				mc->id);
@@ -363,7 +392,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_composite *mc = &mcs[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mcs->id]))
+		if (mc->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mc->id]))
 			continue;
 
 		mtk_clk_unregister_composite(clk_data->hws[mc->id]);
@@ -385,7 +415,8 @@ void mtk_clk_unregister_composites(const struct mtk_composite *mcs, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_composite *mc = &mcs[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mc->id]))
+		if (mc->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mc->id]))
 			continue;
 
 		mtk_clk_unregister_composite(clk_data->hws[mc->id]);
@@ -407,6 +438,11 @@ int mtk_clk_register_dividers(struct device *dev,
 
 	for (i = 0; i <  num; i++) {
 		const struct mtk_clk_divider *mcd = &mcds[i];
+
+		if (!mtk_clk_id_valid(clk_data, mcd->id, mcd->name)) {
+			hw = ERR_PTR(-EINVAL);
+			goto err;
+		}
 
 		if (!IS_ERR_OR_NULL(clk_data->hws[mcd->id])) {
 			pr_warn("Trying to register duplicate clock ID: %d\n",
@@ -433,7 +469,8 @@ err:
 	while (--i >= 0) {
 		const struct mtk_clk_divider *mcd = &mcds[i];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mcd->id]))
+		if (mcd->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mcd->id]))
 			continue;
 
 		clk_hw_unregister_divider(clk_data->hws[mcd->id]);
@@ -455,7 +492,8 @@ void mtk_clk_unregister_dividers(const struct mtk_clk_divider *mcds, int num,
 	for (i = num; i > 0; i--) {
 		const struct mtk_clk_divider *mcd = &mcds[i - 1];
 
-		if (IS_ERR_OR_NULL(clk_data->hws[mcd->id]))
+		if (mcd->id >= clk_data->num ||
+		    IS_ERR_OR_NULL(clk_data->hws[mcd->id]))
 			continue;
 
 		clk_hw_unregister_divider(clk_data->hws[mcd->id]);
@@ -464,6 +502,45 @@ void mtk_clk_unregister_dividers(const struct mtk_clk_divider *mcds, int num,
 }
 EXPORT_SYMBOL_GPL(mtk_clk_unregister_dividers);
 
+static unsigned int mtk_clk_desc_max_id(const struct mtk_clk_desc *mcd)
+{
+	unsigned int i, max_id = 0;
+	bool found = false;
+
+	for (i = 0; i < mcd->num_clks; i++) {
+		found = true;
+		if (mcd->clks[i].id > max_id)
+			max_id = mcd->clks[i].id;
+	}
+	for (i = 0; i < mcd->num_composite_clks; i++) {
+		found = true;
+		if (mcd->composite_clks[i].id > max_id)
+			max_id = mcd->composite_clks[i].id;
+	}
+	for (i = 0; i < mcd->num_divider_clks; i++) {
+		found = true;
+		if (mcd->divider_clks[i].id > max_id)
+			max_id = mcd->divider_clks[i].id;
+	}
+	for (i = 0; i < mcd->num_fixed_clks; i++) {
+		found = true;
+		if (mcd->fixed_clks[i].id > max_id)
+			max_id = mcd->fixed_clks[i].id;
+	}
+	for (i = 0; i < mcd->num_factor_clks; i++) {
+		found = true;
+		if (mcd->factor_clks[i].id > max_id)
+			max_id = mcd->factor_clks[i].id;
+	}
+	for (i = 0; i < mcd->num_mux_clks; i++) {
+		found = true;
+		if (mcd->mux_clks[i].id > max_id)
+			max_id = mcd->mux_clks[i].id;
+	}
+
+	return found ? max_id + 1 : 0;
+}
+
 static int __mtk_clk_simple_probe(struct platform_device *pdev,
 				  struct device_node *node)
 {
@@ -471,6 +548,7 @@ static int __mtk_clk_simple_probe(struct platform_device *pdev,
 	const struct mtk_clk_desc *mcd;
 	struct clk_hw_onecell_data *clk_data;
 	void __iomem *base = NULL;
+	unsigned int max_clk_id;
 	int num_clks, r;
 
 	mcd = device_get_match_data(&pdev->dev);
@@ -513,6 +591,15 @@ static int __mtk_clk_simple_probe(struct platform_device *pdev,
 	num_clks = mcd->num_clks + mcd->num_composite_clks;
 	num_clks += mcd->num_fixed_clks + mcd->num_factor_clks;
 	num_clks += mcd->num_mux_clks + mcd->num_divider_clks;
+
+	/*
+	 * Clock IDs are not necessarily contiguous (the MT6878 topckgen has
+	 * gaps for clocks that are not registered yet); size the table for the
+	 * highest ID so registration never writes past hws[].
+	 */
+	max_clk_id = mtk_clk_desc_max_id(mcd);
+	if (max_clk_id > (unsigned int)num_clks)
+		num_clks = max_clk_id;
 
 	clk_data = mtk_alloc_clk_data(num_clks);
 	if (!clk_data) {

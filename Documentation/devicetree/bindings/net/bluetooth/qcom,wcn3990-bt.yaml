@@ -17,6 +17,10 @@ properties:
       - qcom,wcn3991-bt
       - qcom,wcn3998-bt
 
+  swctrl-gpios:
+    maxItems: 1
+    description: Controller SW_CTRL status signal, sampled as an input.
+
   clocks:
     items:
       - description: External low-power 32.768 kHz clock input

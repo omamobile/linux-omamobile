@@ -994,6 +994,27 @@ gpi_free_desc:
 }
 
 /* processing transfer completion events */
+/*
+ * The TX elements that start an I2C read raise no event of their own. The end of
+ * the read shows that they are done, so release them here. Otherwise reads
+ * without a write in between fill the TX ring after 32 transfers.
+ */
+static void gpi_i2c_release_tx(struct gpii *gpii)
+{
+	struct gchan *tx = &gpii->gchan[GPI_TX_CHAN];
+	struct virt_dma_desc *vd, *tmp;
+	unsigned long flags;
+	LIST_HEAD(done);
+
+	spin_lock_irqsave(&tx->vc.lock, flags);
+	list_splice_tail_init(&tx->vc.desc_issued, &done);
+	tx->ch_ring.rp = tx->ch_ring.wp;
+	spin_unlock_irqrestore(&tx->vc.lock, flags);
+
+	list_for_each_entry_safe(vd, tmp, &done, node)
+		kfree(to_gpi_desc(vd));
+}
+
 static void gpi_process_xfer_compl_event(struct gchan *gchan,
 					 struct xfer_compl_event *compl_event)
 {
@@ -1044,6 +1065,9 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 	smp_wmb();
 
 	chid = compl_event->chid;
+	if (chid == GPI_RX_CHAN && gchan->protocol == QCOM_GPI_I2C)
+		gpi_i2c_release_tx(gpii);
+
 	if (compl_event->code == MSM_GPI_TCE_EOT && gpii->ieob_set) {
 		if (chid == GPI_RX_CHAN)
 			goto gpi_free_desc;

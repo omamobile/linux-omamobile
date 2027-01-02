@@ -5,6 +5,7 @@
  * Copyright (c) 2020, Linaro Ltd.
  */
 
+#include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/qrtr.h>
 #include <linux/workqueue.h>
@@ -218,6 +219,7 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 	struct qrtr_server *srv;
 	struct qrtr_node *node;
 	unsigned long index;
+	int tries = 100;
 	int ret;
 
 	node = node_get(qrtr_ns.local_node);
@@ -226,12 +228,19 @@ static int announce_servers(struct sockaddr_qrtr *sq)
 
 	/* Announce the list of servers registered in this node */
 	xa_for_each(&node->servers, index, srv) {
-		ret = service_announce_new(sq, srv);
+		/* The remote's HELLO can be handled before our own HELLO has been
+		 * sent, and until then its node refuses everything else with
+		 * -EAGAIN. Nothing announces these servers again later, so wait
+		 * for the HELLO, which is sent from another workqueue.
+		 */
+		while ((ret = service_announce_new(sq, srv)) == -EAGAIN &&
+		       tries-- > 0)
+			msleep(20);
 		if (ret < 0) {
 			if (ret == -ENODEV)
 				continue;
 
-			pr_err("failed to announce new service\n");
+			pr_err("failed to announce new service: %d\n", ret);
 			return ret;
 		}
 	}

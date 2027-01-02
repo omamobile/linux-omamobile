@@ -238,6 +238,13 @@ static void qca_power_off(struct hci_uart *hu);
 static void qca_controller_memdump(struct work_struct *work);
 static void qca_dmp_hdr(struct hci_dev *hdev, struct sk_buff *skb);
 
+static bool ibs_host_sleep = true;
+module_param(ibs_host_sleep, bool, 0644);
+MODULE_PARM_DESC(ibs_host_sleep,
+		 "Allow the host to put the controller to sleep over IBS (default true). "
+		 "On boards whose controller never answers the wake-up that follows, "
+		 "clear this to keep it awake instead.");
+
 static enum qca_btsoc_type qca_soc_type(struct hci_uart *hu)
 {
 	enum qca_btsoc_type soc_type;
@@ -481,6 +488,11 @@ static void hci_ibs_tx_idle_timeout(struct timer_list *t)
 
 	spin_lock_irqsave_nested(&qca->hci_ibs_lock,
 				 flags, SINGLE_DEPTH_NESTING);
+
+	if (!ibs_host_sleep) {
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
+		return;
+	}
 
 	switch (qca->tx_ibs_state) {
 	case HCI_IBS_TX_AWAKE:
@@ -1038,7 +1050,7 @@ static void qca_controller_memdump(struct work_struct *work)
 	struct hci_uart *hu = qca->hu;
 	struct sk_buff *skb;
 	struct qca_memdump_event_hdr *cmd_hdr;
-	struct qca_memdump_info *qca_memdump = qca->qca_memdump;
+	struct qca_memdump_info *qca_memdump;
 	struct qca_dump_size *dump;
 	u16 seq_no;
 	u32 rx_size;
@@ -1048,6 +1060,16 @@ static void qca_controller_memdump(struct work_struct *work)
 	while ((skb = skb_dequeue(&qca->rx_memdump_q))) {
 
 		mutex_lock(&qca->hci_memdump_lock);
+
+		/* Re-read this on every iteration. Completing a dump frees
+		 * the buffer and clears qca->qca_memdump, but a cached copy
+		 * would stay behind and be written through on the next pass,
+		 * which happens whenever the packets of the following dump
+		 * are already queued -- as they are when the controller
+		 * crashes repeatedly.
+		 */
+		qca_memdump = qca->qca_memdump;
+
 		/* Skip processing the received packets if timeout detected
 		 * or memdump collection completed.
 		 */
@@ -1127,6 +1149,7 @@ static void qca_controller_memdump(struct work_struct *work)
 		if (!test_bit(QCA_MEMDUMP_COLLECTION, &qca->flags)) {
 			bt_dev_err(hu->hdev, "QCA: Discarding other packets");
 			kfree(qca_memdump);
+			qca->qca_memdump = NULL;
 			kfree_skb(skb);
 			mutex_unlock(&qca->hci_memdump_lock);
 			return;
@@ -1921,6 +1944,7 @@ static int qca_setup(struct hci_uart *hu)
 	struct qca_btsoc_version ver;
 	struct qca_serdev *qcadev = NULL;
 	const char *soc_name;
+	unsigned long ibs_flags;
 
 	if (hu->serdev)
 		qcadev = serdev_device_get_drvdata(hu->serdev);
@@ -1946,9 +1970,31 @@ static int qca_setup(struct hci_uart *hu)
 	case QCA_WCN3950:
 	case QCA_WCN3988:
 	case QCA_WCN3990:
-	case QCA_WCN3991:
 	case QCA_WCN3998:
 		soc_name = "wcn399x";
+		break;
+
+	case QCA_WCN3991:
+		soc_name = "wcn399x";
+		/*
+		 * On the SM-P613 (WCN3991) this controller claims extended
+		 * advertising in its LE features but answers
+		 * HCI_OP_LE_READ_NUM_SUPPORTED_ADV_SETS with Command
+		 * Disallowed, which aborts initialisation and leaves the
+		 * controller down. It likewise claims the extended scanning
+		 * commands and then never answers LE Set Extended Scan
+		 * Parameters at all, so discovery times out.
+		 */
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_ADV);
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
+		/*
+		 * It also advertises LE Extended Create Connection in its
+		 * supported commands and answers it with Command Disallowed,
+		 * so no LE connection is ever established. This is a separate
+		 * quirk from HCI_QUIRK_BROKEN_EXT_ADV -- use_ext_conn() does
+		 * not consult ext_adv_capable().
+		 */
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
 		break;
 
 	case QCA_WCN6750:
@@ -2032,6 +2078,21 @@ retry:
 	ret = qca_uart_setup(hdev, qca_baudrate, soc_type, ver,
 			firmware_name, rampatch_name);
 	if (!ret) {
+		/* A controller reset runs setup again but never runs
+		 * qca_open() again, so the IBS state machine can still be
+		 * sitting in HCI_IBS_TX_WAKING from the failure that caused
+		 * the reset -- with no retransmit timer left to carry it out
+		 * of that state. Every later packet would then queue behind a
+		 * wake-up that is never sent again, and the controller would
+		 * look dead until the next reboot.
+		 */
+		timer_delete_sync(&qca->wake_retrans_timer);
+		timer_delete_sync(&qca->tx_idle_timer);
+		spin_lock_irqsave(&qca->hci_ibs_lock, ibs_flags);
+		qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+		qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
+		spin_unlock_irqrestore(&qca->hci_ibs_lock, ibs_flags);
+
 		clear_bit(QCA_IBS_DISABLED, &qca->flags);
 		qca_debugfs_init(hdev);
 		hu->hdev->hw_error = qca_hw_error;
@@ -2722,6 +2783,9 @@ static int __maybe_unused qca_suspend(struct device *dev)
 		fallthrough;
 	case HCI_IBS_TX_AWAKE:
 		timer_delete(&qca->tx_idle_timer);
+
+		if (!ibs_host_sleep)
+			break;
 
 		serdev_device_write_flush(hu->serdev);
 		cmd = HCI_IBS_SLEEP_IND;

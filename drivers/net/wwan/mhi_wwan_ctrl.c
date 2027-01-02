@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/wwan.h>
 
 /* MHI wwan flags */
@@ -217,6 +218,17 @@ static int mhi_wwan_ctrl_probe(struct mhi_device *mhi_dev,
 	struct mhi_wwan_dev *mhiwwan;
 	struct wwan_port *port;
 
+	/*
+	 * Seven other MHI PCI configs expose a "SAHARA" channel, but only the
+	 * flashless SDX55M on Samsung Galaxy S20 FE (r8q) uses a userspace
+	 * WWAN Sahara port (/dev/wwan0sahara0 for firmware/crash dumps and
+	 * /dev/wwan0sahara1 for the EFS channel). Leave other modems alone.
+	 */
+	if (id->driver_data == WWAN_PORT_SAHARA &&
+	    !(of_machine_is_compatible("samsung,r8q") &&
+	      cntrl->name && !strcmp(cntrl->name, "qcom-sdx55m")))
+		return -ENODEV;
+
 	mhiwwan = kzalloc_obj(*mhiwwan);
 	if (!mhiwwan)
 		return -ENOMEM;
@@ -263,6 +275,7 @@ static const struct mhi_device_id mhi_wwan_ctrl_match_table[] = {
 	{ .chan = "DIAG", .driver_data = WWAN_PORT_QCDM },
 	{ .chan = "FIREHOSE", .driver_data = WWAN_PORT_FIREHOSE },
 	{ .chan = "NMEA", .driver_data = WWAN_PORT_NMEA },
+	{ .chan = "SAHARA", .driver_data = WWAN_PORT_SAHARA },
 	{},
 };
 MODULE_DEVICE_TABLE(mhi, mhi_wwan_ctrl_match_table);

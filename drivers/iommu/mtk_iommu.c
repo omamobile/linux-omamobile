@@ -60,6 +60,8 @@
 #define F_MMU_WR_THROT_DIS_MASK			(BIT(5) | BIT(21))
 
 #define REG_MMU_CTRL_REG			0x110
+#define F_MMU_MON_EN				BIT(1)
+#define F_MMU_SYNC_INVLDT_EN			BIT(3)
 #define F_MMU_TF_PROT_TO_PROGRAM_ADDR		(2 << 4)
 #define F_MMU_PREFETCH_RT_REPLACE_MOD		BIT(4)
 #define F_MMU_TF_PROT_TO_PROGRAM_ADDR_MT8173	(2 << 5)
@@ -149,6 +151,32 @@
 #define INT_ID_PORT_WIDTH_6		BIT(19)
 #define CFG_IFA_MASTER_IN_ATF		BIT(20)
 #define DL_WITH_MULTI_LARB		BIT(21)
+/*
+ * The M4U is owned by the MTEE (GenieZone) hypervisor ("hyp-mmu type2"):
+ * the hardware walks a hypervisor-owned table. The hypervisor traps the
+ * PT_BASE write and mirrors ranges of the kernel table into the hardware
+ * table on request, so every map/unmap must be followed by a sync call.
+ */
+#define HYP_MMU_TYPE2			BIT(22)
+/* APU M4U needs explicit CPE_DONE polling after full TLB invalidation */
+#define TLB_SYNC_EN			BIT(23)
+/* Port IDs carry the IOVA domain in bits [19:16] instead of a LARB mask */
+#define GET_DOM_ID_LEGACY		BIT(24)
+
+#define MTK_SIP_HYPMMU_TYPE2_ENABLED	0xbb00ffa4
+#define MTK_SIP_HYPMMU_TYPE2_INV	0xbb00ffa7
+
+/*
+ * The secure bank (bank 4) of such an M4U belongs to TF-A, which uses it for
+ * its own masters (e.g. its secure GCE thread). TF-A sets it up on request and
+ * has to back it up and restore it around a power cycle of the M4U.
+ * Command: type[31:24] id[23:16] bank[15:8] cmd[7:0].
+ */
+#define MTK_SIP_IOMMU_SECURE_CONTROL	MTK_SIP_SMC_CMD(0x514)
+#define MTK_IOMMU_SEC_BK		4
+#define MTK_IOMMU_SEC_BK_INIT		0
+#define MTK_IOMMU_SEC_BK_BACKUP		2
+#define MTK_IOMMU_SEC_BK_RESTORE	3
 
 #define MTK_IOMMU_HAS_FLAG_MASK(pdata, _x, mask)	\
 				((((pdata)->flags) & (mask)) == (_x))
@@ -158,6 +186,10 @@
 							MTK_IOMMU_TYPE_MASK)
 
 #define MTK_INVALID_LARBID		MTK_LARB_NR_MAX
+
+/* Vendor/stock port-ID encoding: tab[21:20] | dom[19:16] | larb[10:5] | port[4:0] */
+#define MTK_M4U_TO_DOM(id)		(((id) >> 16) & 0xf)
+#define MTK_M4U_TO_TAB(id)		(((id) >> 20) & 0x3)
 
 #define MTK_LARB_COM_MAX	8
 #define MTK_LARB_SUBCOM_MAX	8
@@ -172,6 +204,7 @@ enum mtk_iommu_plat {
 	M4U_MT8167,
 	M4U_MT8173,
 	M4U_MT8183,
+	M4U_MT6878,
 	M4U_MT8186,
 	M4U_MT8188,
 	M4U_MT8189,
@@ -219,6 +252,11 @@ struct mtk_iommu_plat_data {
 	struct {
 		unsigned int	iova_region_nr;
 		const struct mtk_iommu_iova_region	*iova_region;
+	/* Identity-mapped window: the DRAM the masters can address physically */
+	phys_addr_t		direct_base;
+	size_t			direct_size;
+	u32			hyp_tab_id;	/* hypervisor table of this IOMMU */
+	u32			sec_type;	/* IOMMU type in the secure bank calls */
 		/*
 		 * Indicate the correspondence between larbs, ports and regions.
 		 *
@@ -251,6 +289,7 @@ struct mtk_iommu_bank_data {
 	struct mtk_iommu_data		*parent_data;
 	spinlock_t			tlb_lock; /* lock for tlb range flush */
 	struct mtk_iommu_domain		*m4u_dom; /* Each bank has a domain */
+	struct mtk_iommu_domain		*deferred_dom; /* Attached, hw init deferred */
 };
 
 struct mtk_iommu_data {
@@ -260,6 +299,8 @@ struct mtk_iommu_data {
 	struct mtk_iommu_suspend_reg	reg;
 	struct iommu_group		*m4u_group[MTK_IOMMU_GROUP_MAX];
 	bool                            enable_4GB;
+	bool				hyp_mmu; /* HYP_MMU_TYPE2 active */
+	bool				sec_bk_saved;
 
 	struct iommu_device		iommu;
 	const struct mtk_iommu_plat_data *plat_data;
@@ -270,6 +311,12 @@ struct mtk_iommu_data {
 
 	struct regmap			*pericfg;
 	struct mutex			mutex; /* Protect m4u_group/m4u_dom above */
+
+	/* APU hyp-mmu mirror updates deferred while the IOMMU is suspended */
+	spinlock_t			apu_sync_lock;
+	bool				apu_sync_pending;
+	unsigned long			apu_sync_start;
+	unsigned long			apu_sync_end;
 
 	/*
 	 * In the sharing pgtable case, list data->list to the global list like m4ulist.
@@ -393,11 +440,22 @@ static void mtk_iommu_tlb_flush_all(struct mtk_iommu_data *data)
 	struct mtk_iommu_bank_data *bank = &data->bank[0];
 	void __iomem *base = bank->base;
 	unsigned long flags;
+	u32 tmp;
+	int ret;
 
 	spin_lock_irqsave(&bank->tlb_lock, flags);
 	writel_relaxed(F_INVLD_EN1 | F_INVLD_EN0, base + data->plat_data->inv_sel_reg);
 	writel_relaxed(F_ALL_INVLD, base + REG_MMU_INVALIDATE);
 	wmb(); /* Make sure the tlb flush all done */
+	if (MTK_IOMMU_HAS_FLAG(data->plat_data, TLB_SYNC_EN) &&
+	    (readl_relaxed(base + REG_MMU_CTRL_REG) & F_MMU_SYNC_INVLDT_EN)) {
+		ret = readl_poll_timeout_atomic(base + REG_MMU_CPE_DONE,
+						tmp, tmp != 0, 10, 1000);
+		if (ret)
+			dev_warn_ratelimited(data->dev,
+					     "TLB flush all timed out\n");
+		writel_relaxed(0, base + REG_MMU_CPE_DONE);
+	}
 	spin_unlock_irqrestore(&bank->tlb_lock, flags);
 }
 
@@ -570,6 +628,23 @@ static int mtk_iommu_get_iova_region_id(struct device *dev,
 	const u32 *rgn_larb_msk;
 	int i;
 
+	if (MTK_IOMMU_HAS_FLAG(plat_data, GET_DOM_ID_LEGACY)) {
+		unsigned int domid;
+
+		if (!fwspec || !fwspec->num_ids) {
+			dev_err(dev, "missing IOMMU port ID for legacy domain\n");
+			return -EINVAL;
+		}
+		domid = MTK_M4U_TO_DOM(fwspec->ids[0]);
+		if (domid >= plat_data->iova_region_nr) {
+			dev_err(dev,
+				"invalid legacy IOMMU domain %u (regions %u)\n",
+				domid, plat_data->iova_region_nr);
+			return -EINVAL;
+		}
+		return domid;
+	}
+
 	if (plat_data->iova_region_nr == 1)
 		return 0;
 
@@ -683,6 +758,18 @@ static int mtk_iommu_domain_finalise(struct mtk_iommu_domain *dom,
 	else
 		dom->cfg.oas = 35;
 
+	if (MTK_IOMMU_HAS_FLAG(data->plat_data, HYP_MMU_TYPE2)) {
+		struct arm_smccc_res res;
+
+		arm_smccc_smc(MTK_SIP_HYPMMU_TYPE2_ENABLED, 0, 0, 0, 0, 0, 0, 0, &res);
+		if (res.a0 == 1) {
+			dev_info_once(data->dev, "page table is mirrored by the hypervisor\n");
+			/* The hypervisor walks our table with the CPU. */
+			data->hyp_mmu = true;
+			dom->cfg.coherent_walk = true;
+		}
+	}
+
 	dom->iop = alloc_io_pgtable_ops(ARM_V7S, &dom->cfg, data);
 	if (!dom->iop) {
 		dev_err(data->dev, "Failed to alloc io pgtable\n");
@@ -718,6 +805,32 @@ static void mtk_iommu_domain_free(struct iommu_domain *domain)
 	kfree(to_mtk_domain(domain));
 }
 
+static void mtk_iommu_hyp_sync(struct mtk_iommu_data *data,
+			       unsigned long start, unsigned long end);
+static void mtk_iommu_apu_sync_defer(struct mtk_iommu_data *data,
+				     unsigned long start, unsigned long end);
+static bool mtk_iommu_apu_sync_take(struct mtk_iommu_data *data,
+				    unsigned long *start, unsigned long *end);
+
+/*
+ * The firmware switches the masters behind such an M4U between bypass and
+ * translation on its own (the display ports get translated after every power
+ * cycle of the display), so memory they are handed by physical address has to
+ * read the same either way: map it 1:1.
+ */
+static void mtk_iommu_map_direct(struct mtk_iommu_domain *dom, struct mtk_iommu_data *data)
+{
+	const struct mtk_iommu_plat_data *plat = data->plat_data;
+	size_t mapped = 0;
+	int ret;
+
+	ret = dom->iop->map_pages(dom->iop, plat->direct_base, plat->direct_base, SZ_16M,
+				  plat->direct_size / SZ_16M, IOMMU_READ | IOMMU_WRITE,
+				  GFP_KERNEL, &mapped);
+	if (ret || mapped != plat->direct_size)
+		dev_warn(data->dev, "identity mapping failed: %d (0x%zx)\n", ret, mapped);
+}
+
 static int mtk_iommu_attach_device(struct iommu_domain *domain,
 				   struct device *dev, struct iommu_domain *old)
 {
@@ -727,6 +840,7 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 	struct device *m4udev = data->dev;
 	struct mtk_iommu_bank_data *bank;
 	unsigned int bankid;
+	bool direct_sync = false;
 	int ret, region_id;
 
 	region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
@@ -747,28 +861,52 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 			return ret;
 		}
 		dom->bank = &data->bank[bankid];
+
+		if (data->plat_data->direct_size) {
+			mtk_iommu_map_direct(dom, data);
+			direct_sync = true;
+		}
 	}
 	mutex_unlock(&dom->mutex);
 
 	mutex_lock(&data->mutex);
 	bank = &data->bank[bankid];
 	if (!bank->m4u_dom) { /* Initialize the M4U HW for each a BANK */
-		ret = pm_runtime_resume_and_get(m4udev);
-		if (ret < 0) {
-			dev_err(m4udev, "pm get fail(%d) in attach.\n", ret);
-			goto err_unlock;
-		}
+		if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
+			/*
+			 * The APU IOMMU shares the APU power rail and its secure
+			 * bank init talks to hardware owned by APU top/ATF. Device
+			 * probe attaches before APU top is powered; defer bank0
+			 * initialization until the APU IOMMU runtime resumes after
+			 * APU top power-on (mtk_apu_power_locked()).
+			 */
+			if (!bank->deferred_dom)
+				bank->deferred_dom = dom;
+		} else {
+			ret = pm_runtime_resume_and_get(m4udev);
+			if (ret < 0) {
+				dev_err(m4udev, "pm get fail(%d) in attach.\n",
+					ret);
+				goto err_unlock;
+			}
 
-		ret = mtk_iommu_hw_init(data, bankid);
-		if (ret) {
+			ret = mtk_iommu_hw_init(data, bankid);
+			if (ret) {
+				pm_runtime_put(m4udev);
+				goto err_unlock;
+			}
+			bank->m4u_dom = dom;
+			writel(dom->cfg.arm_v7s_cfg.ttbr,
+			       bank->base + REG_MMU_PT_BASE_ADDR);
+
 			pm_runtime_put(m4udev);
-			goto err_unlock;
 		}
-		bank->m4u_dom = dom;
-		writel(dom->cfg.arm_v7s_cfg.ttbr, bank->base + REG_MMU_PT_BASE_ADDR);
-
-		pm_runtime_put(m4udev);
 	}
+	/* The hypervisor can only mirror the table once it knows where it is */
+	if (direct_sync)
+		mtk_iommu_hyp_sync(data, data->plat_data->direct_base,
+				   data->plat_data->direct_base +
+				   data->plat_data->direct_size - 1);
 	mutex_unlock(&data->mutex);
 
 	if (region_id > 0) {
@@ -835,17 +973,162 @@ static size_t mtk_iommu_unmap(struct iommu_domain *domain,
 static void mtk_iommu_flush_iotlb_all(struct iommu_domain *domain)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
+	struct mtk_iommu_data *data;
+	unsigned long start, end;
 
-	if (dom->bank)
-		mtk_iommu_tlb_flush_all(dom->bank->parent_data);
+	if (!dom->bank)
+		return;
+
+	data = dom->bank->parent_data;
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
+		/*
+		 * The APU IOMMU registers live on the APU power rail; skip
+		 * flushes while it is suspended (runtime resume flushes all).
+		 */
+		if (!READ_ONCE(dom->bank->m4u_dom) ||
+		    pm_runtime_get_if_in_use(data->dev) <= 0)
+			return;
+		if (mtk_iommu_apu_sync_take(data, &start, &end))
+			mtk_iommu_hyp_sync(data, start, end);
+		mtk_iommu_tlb_flush_all(data);
+		pm_runtime_put(data->dev);
+		return;
+	}
+
+	mtk_iommu_tlb_flush_all(data);
+}
+
+/*
+ * Ask the hypervisor to mirror [start, end] of our table into the HW table.
+ * Addresses are passed as (addr[31:12] << 12) | addr[34:32].
+ */
+static void mtk_iommu_hyp_sync(struct mtk_iommu_data *data,
+			       unsigned long start, unsigned long end)
+{
+	struct arm_smccc_res res;
+	u64 s = start, e = end;
+
+	if (!data->hyp_mmu)
+		return;
+
+	arm_smccc_smc(MTK_SIP_HYPMMU_TYPE2_INV,
+		      lower_32_bits(s & ~0xfffULL) | upper_32_bits(s),
+		      lower_32_bits(e & ~0xfffULL) | upper_32_bits(e),
+		      data->plat_data->hyp_tab_id, 0, 0, 0, 0, &res);
+	if (res.a0)
+		dev_err(data->dev, "hyp-mmu sync failed %lu, iova 0x%llx-0x%llx\n",
+			res.a0, s, e);
+}
+
+static void mtk_iommu_apu_sync_defer(struct mtk_iommu_data *data,
+				     unsigned long start, unsigned long end)
+{
+	unsigned long flags;
+
+	if (!data->hyp_mmu || end < start)
+		return;
+
+	spin_lock_irqsave(&data->apu_sync_lock, flags);
+	if (!data->apu_sync_pending) {
+		data->apu_sync_start = start;
+		data->apu_sync_end = end;
+		data->apu_sync_pending = true;
+	} else {
+		data->apu_sync_start = min(data->apu_sync_start, start);
+		data->apu_sync_end = max(data->apu_sync_end, end);
+	}
+	spin_unlock_irqrestore(&data->apu_sync_lock, flags);
+}
+
+static bool mtk_iommu_apu_sync_take(struct mtk_iommu_data *data,
+				    unsigned long *start, unsigned long *end)
+{
+	unsigned long flags;
+	bool pending;
+
+	if (!data->hyp_mmu)
+		return false;
+
+	spin_lock_irqsave(&data->apu_sync_lock, flags);
+	pending = data->apu_sync_pending;
+	if (pending) {
+		*start = data->apu_sync_start;
+		*end = data->apu_sync_end;
+		data->apu_sync_pending = false;
+	}
+	spin_unlock_irqrestore(&data->apu_sync_lock, flags);
+	return pending;
+}
+
+/*
+ * Replay any deferred mirror updates together with the current range while
+ * the APU IOMMU is runtime-active, then flush the merged TLB range.
+ */
+static void mtk_iommu_apu_sync_active(struct mtk_iommu_bank_data *bank,
+				      unsigned long start, unsigned long end)
+{
+	struct mtk_iommu_data *data = bank->parent_data;
+	unsigned long pstart, pend;
+
+	if (end >= start) {
+		if (mtk_iommu_apu_sync_take(data, &pstart, &pend)) {
+			start = min(start, pstart);
+			end = max(end, pend);
+		}
+	} else {
+		if (!mtk_iommu_apu_sync_take(data, &pstart, &pend))
+			return;
+		start = pstart;
+		end = pend;
+	}
+	mtk_iommu_hyp_sync(data, start, end);
+	mtk_iommu_tlb_flush_range_sync(start, end - start + 1, bank);
+}
+
+/*
+ * Record an update that ran while the APU IOMMU was suspended.  If resume
+ * completed right after the caller observed it suspended, replay now so the
+ * mirror cannot stay stale until the next power cycle.
+ */
+static void mtk_iommu_apu_sync_suspended(struct mtk_iommu_bank_data *bank,
+					 unsigned long start, unsigned long end)
+{
+	struct mtk_iommu_data *data = bank->parent_data;
+	unsigned long pstart, pend;
+
+	mtk_iommu_apu_sync_defer(data, start, end);
+	if (!data->hyp_mmu || !READ_ONCE(bank->m4u_dom))
+		return;
+	if (pm_runtime_get_if_in_use(data->dev) <= 0)
+		return;
+	if (mtk_iommu_apu_sync_take(data, &pstart, &pend))
+		mtk_iommu_apu_sync_active(bank, pstart, pend);
+	pm_runtime_put(data->dev);
 }
 
 static void mtk_iommu_iotlb_sync(struct iommu_domain *domain,
 				 struct iommu_iotlb_gather *gather)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
+	struct mtk_iommu_data *data = dom->bank->parent_data;
 	size_t length = gather->end - gather->start + 1;
 
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
+		if (!READ_ONCE(dom->bank->m4u_dom) ||
+		    pm_runtime_get_if_in_use(data->dev) <= 0) {
+			if (gather->end >= gather->start)
+				mtk_iommu_apu_sync_suspended(dom->bank,
+							     gather->start,
+							     gather->end);
+			return;
+		}
+		mtk_iommu_apu_sync_active(dom->bank, gather->start, gather->end);
+		pm_runtime_put(data->dev);
+		return;
+	}
+
+	if (gather->end >= gather->start)
+		mtk_iommu_hyp_sync(data, gather->start, gather->end);
 	mtk_iommu_tlb_flush_range_sync(gather->start, length, dom->bank);
 }
 
@@ -853,7 +1136,28 @@ static int mtk_iommu_sync_map(struct iommu_domain *domain, unsigned long iova,
 			      size_t size)
 {
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
+	struct mtk_iommu_data *data = dom->bank->parent_data;
 
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
+		/*
+		 * Never touch APU IOMMU registers or send hypervisor syncs
+		 * while the APU rail is off; deferred updates are replayed on
+		 * runtime resume and runtime resume flushes the TLB.
+		 */
+		if (!size)
+			return 0;
+		if (!READ_ONCE(dom->bank->m4u_dom) ||
+		    pm_runtime_get_if_in_use(data->dev) <= 0) {
+			mtk_iommu_apu_sync_suspended(dom->bank, iova,
+						     iova + size - 1);
+			return 0;
+		}
+		mtk_iommu_apu_sync_active(dom->bank, iova, iova + size - 1);
+		pm_runtime_put(data->dev);
+		return 0;
+	}
+
+	mtk_iommu_hyp_sync(data, iova, iova + size - 1);
 	mtk_iommu_tlb_flush_range_sync(iova, size, dom->bank);
 	return 0;
 }
@@ -1035,12 +1339,23 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 
 	if ((int)regionid < 0)
 		return;
+
+	/* Keep the identity-mapped window out of the IOVA allocator */
+	if (data->plat_data->direct_size) {
+		region = iommu_alloc_resv_region(data->plat_data->direct_base,
+						 data->plat_data->direct_size,
+						 prot, IOMMU_RESV_RESERVED, GFP_KERNEL);
+		if (!region)
+			return;
+		list_add_tail(&region->list, head);
+	}
+
 	curdom = data->plat_data->iova_region + regionid;
 	for (i = 0; i < data->plat_data->iova_region_nr; i++) {
 		resv = data->plat_data->iova_region + i;
 
 		/* Only reserve when the region is inside the current domain */
-		if (resv->iova_base <= curdom->iova_base ||
+		if (resv->iova_base < curdom->iova_base ||
 		    resv->iova_base + resv->size >= curdom->iova_base + curdom->size)
 			continue;
 
@@ -1075,6 +1390,18 @@ static const struct iommu_ops mtk_iommu_ops = {
 	}
 };
 
+static void mtk_iommu_sec_bank_call(const struct mtk_iommu_data *data, u32 cmd)
+{
+	struct arm_smccc_res res;
+
+	/* command | bank << 8 | IOMMU id (always 0 here) << 16 | IOMMU type << 24 */
+	arm_smccc_smc(MTK_SIP_IOMMU_SECURE_CONTROL,
+		      (data->plat_data->sec_type << 24) | (MTK_IOMMU_SEC_BK << 8) | cmd,
+		      0, 0, 0, 0, 0, 0, &res);
+	if (res.a0)
+		dev_warn(data->dev, "secure bank command %u failed: %lu\n", cmd, res.a0);
+}
+
 static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int bankid)
 {
 	const struct mtk_iommu_bank_data *bankx = &data->bank[bankid];
@@ -1090,7 +1417,10 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 			 F_MMU_TF_PROT_TO_PROGRAM_ADDR_MT8173;
 	} else {
 		regval = readl_relaxed(bank0->base + REG_MMU_CTRL_REG);
-		regval |= F_MMU_TF_PROT_TO_PROGRAM_ADDR;
+		if (MTK_IOMMU_HAS_FLAG(data->plat_data, TLB_SYNC_EN))
+			regval |= F_MMU_SYNC_INVLDT_EN | F_MMU_MON_EN;
+		else
+			regval |= F_MMU_TF_PROT_TO_PROGRAM_ADDR;
 	}
 	writel_relaxed(regval, bank0->base + REG_MMU_CTRL_REG);
 
@@ -1120,7 +1450,13 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 		regval = 0;
 	} else {
 		regval = readl_relaxed(bank0->base + REG_MMU_MISC_CTRL);
-		if (!MTK_IOMMU_HAS_FLAG(data->plat_data, STD_AXI_MODE))
+		/*
+		 * Vendor MT6878 APU IOMMU neither sets NOT_STD_AXI_MODE nor
+		 * OUT_ORDER_WR_EN, so it preserves whatever LK/ATF programmed.
+		 * Clearing the standard-AXI bits here was a mainline-only delta.
+		 */
+		if (!MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU) &&
+		    !MTK_IOMMU_HAS_FLAG(data->plat_data, STD_AXI_MODE))
 			regval &= ~F_MMU_STANDARD_AXI_MODE_MASK;
 		if (MTK_IOMMU_HAS_FLAG(data->plat_data, OUT_ORDER_WR_EN))
 			regval &= ~F_MMU_IN_ORDER_WR_EN_MASK;
@@ -1151,6 +1487,9 @@ static int mtk_iommu_hw_init(const struct mtk_iommu_data *data, unsigned int ban
 		regval = lower_32_bits(data->protect_base) |
 			 upper_32_bits(data->protect_base);
 	writel_relaxed(regval, bankx->base + REG_MMU_IVRP_PADDR);
+
+	if (MTK_IOMMU_HAS_FLAG(data->plat_data, HYP_MMU_TYPE2))
+		mtk_iommu_sec_bank_call(data, MTK_IOMMU_SEC_BK_INIT);
 
 	if (devm_request_irq(bankx->parent_dev, bankx->irq, mtk_iommu_isr, 0,
 			     dev_name(bankx->parent_dev), (void *)bankx)) {
@@ -1373,6 +1712,7 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 		bank->id = i;
 		bank->base = base + i * MTK_IOMMU_BANK_SZ;
 		bank->m4u_dom = NULL;
+		bank->deferred_dom = NULL;
 
 		bank->irq = platform_get_irq(pdev, i);
 		if (bank->irq < 0)
@@ -1416,6 +1756,7 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, data);
 	mutex_init(&data->mutex);
+	spin_lock_init(&data->apu_sync_lock);
 
 	if (MTK_IOMMU_HAS_FLAG(data->plat_data, SHARE_PGTABLE)) {
 		list_add_tail(&data->list, data->plat_data->hw_list);
@@ -1493,6 +1834,10 @@ static int __maybe_unused mtk_iommu_runtime_suspend(struct device *dev)
 	void __iomem *base;
 	int i = 0;
 
+	/* The APU IOMMU keeps its registers while the APU sleeps */
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU))
+		return 0;
+
 	base = data->bank[i].base;
 	reg->wr_len_ctrl = readl_relaxed(base + REG_MMU_WR_LEN_CTRL);
 	reg->misc_ctrl = readl_relaxed(base + REG_MMU_MISC_CTRL);
@@ -1507,6 +1852,10 @@ static int __maybe_unused mtk_iommu_runtime_suspend(struct device *dev)
 		reg->int_main_control[i] = readl_relaxed(base + REG_MMU_INT_MAIN_CONTROL);
 		reg->ivrp_paddr[i] = readl_relaxed(base + REG_MMU_IVRP_PADDR);
 	} while (++i < data->plat_data->banks_num);
+	if (MTK_IOMMU_HAS_FLAG(data->plat_data, HYP_MMU_TYPE2)) {
+		mtk_iommu_sec_bank_call(data, MTK_IOMMU_SEC_BK_BACKUP);
+		data->sec_bk_saved = true;
+	}
 	clk_disable_unprepare(data->bclk);
 	return 0;
 }
@@ -1518,6 +1867,39 @@ static int __maybe_unused mtk_iommu_runtime_resume(struct device *dev)
 	struct mtk_iommu_domain *m4u_dom;
 	void __iomem *base;
 	int ret, i = 0;
+
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_APU)) {
+		struct mtk_iommu_bank_data *bank = &data->bank[0];
+		unsigned long start, end;
+
+		if (!bank->m4u_dom && bank->deferred_dom) {
+			ret = mtk_iommu_hw_init(data, 0);
+			if (ret)
+				return ret;
+			bank->m4u_dom = bank->deferred_dom;
+			writel(bank->m4u_dom->cfg.arm_v7s_cfg.ttbr,
+			       bank->base + REG_MMU_PT_BASE_ADDR);
+			dev_info(data->dev,
+				 "APU IOMMU initialized after APU power-on (ttbr=0x%x pt_base=0x%x ctrl=0x%x misc=0x%x)\n",
+				 bank->m4u_dom->cfg.arm_v7s_cfg.ttbr,
+				 readl_relaxed(bank->base + REG_MMU_PT_BASE_ADDR),
+				 readl_relaxed(bank->base + REG_MMU_CTRL_REG),
+				 readl_relaxed(bank->base + REG_MMU_MISC_CTRL));
+		} else if (!bank->m4u_dom) {
+			dev_warn_once(data->dev,
+				      "APU IOMMU resumed before consumer attach; deferred init pending\n");
+		}
+		if (bank->m4u_dom) {
+			/*
+			 * Replay map/unmap GZ mirror updates that happened
+			 * while the IOMMU was suspended before invalidating.
+			 */
+			if (mtk_iommu_apu_sync_take(data, &start, &end))
+				mtk_iommu_hyp_sync(data, start, end);
+			mtk_iommu_tlb_flush_all(data);
+		}
+		return 0;
+	}
 
 	ret = clk_prepare_enable(data->bclk);
 	if (ret) {
@@ -1548,6 +1930,9 @@ static int __maybe_unused mtk_iommu_runtime_resume(struct device *dev)
 		writel_relaxed(reg->ivrp_paddr[i], base + REG_MMU_IVRP_PADDR);
 		writel(m4u_dom->cfg.arm_v7s_cfg.ttbr, base + REG_MMU_PT_BASE_ADDR);
 	} while (++i < data->plat_data->banks_num);
+
+	if (data->sec_bk_saved)
+		mtk_iommu_sec_bank_call(data, MTK_IOMMU_SEC_BK_RESTORE);
 
 	/*
 	 * Users may allocate dma buffer before they call pm_runtime_get,
@@ -1672,6 +2057,74 @@ static const unsigned int mt8186_larb_region_msk[MT8192_MULTI_REGION_NR_MAX][MTK
 	[3] = {0},
 	[4] = {[13] = BIT(9) | BIT(10)},	/* larb13 port9/10 */
 	[5] = {[14] = ~0},			/* larb14 */
+};
+
+/*
+ * MT6878 display M4U. Minimal single-bank config whose only purpose in this
+ * port is to give the GCE/CMDQ a translating default domain so it can fetch
+ * its command buffer (which dma-direct places above 4 GB, out of the GCE's
+ * reach). The M4U is owned by the hypervisor (HYP_MMU_TYPE2): the PT_BASE
+ * write is trapped and our table is mirrored on every map/unmap. The display
+ * (OVL via larb0) is deliberately left OUT of mediatek,larbs so it keeps its
+ * working physical (bypass) path; only a fake GCE larb (id 21, standing in
+ * for the vendor's pseudo-larb 41) is attached. larbid_remap is only used by
+ * the fault handler print, so a placeholder is fine. single_domain = one
+ * 0..4 GB aperture, one page table.
+ */
+static const struct mtk_iommu_plat_data mt6878_data = {
+	.m4u_plat       = M4U_MT6878,
+	.flags          = HAS_BCLK | HAS_SUB_COMM_3BITS | OUT_ORDER_WR_EN |
+			  WR_THROT_EN | IOVA_34_EN | MTK_IOMMU_TYPE_MM |
+			  PGTABLE_PA_35_EN | HYP_MMU_TYPE2,
+	.inv_sel_reg    = REG_MMU_INV_SEL_GEN2,
+	.banks_num      = 1,
+	.banks_enable   = {true},
+	.iova_region    = single_domain,
+	.iova_region_nr = ARRAY_SIZE(single_domain),
+	.direct_base    = 0x40000000,
+	.direct_size    = 0xc0000000,
+	.larbid_remap   = {{0}, {1}, {21}, {0}, {0}, {0}, {0}, {0}},
+};
+
+/*
+ * MT6878 APU M4U IOVA regions (vendor multi-domain model, bank0 normal):
+ *  0 APU_DATA    16GB data aperture
+ *  1 APU_SECURE  512MB ATF reserved rows / secure mblock (same base as DATA)
+ *  2 APU_CODE    1GB..4GB RV33/MDLA code and descriptors
+ *  3 LK_RESV     ATF reserved rows 0..3
+ *  4 APU_INVALID 512MB hole (must not be allocated)
+ * Banks 1..4 are protected/secure banks owned by TF-A and are not handled
+ * by this single-bank driver. GET_DOM_ID_LEGACY decodes the domain from the
+ * stock port-ID encoding (dom bits [19:16]) so stock IDs 0x100540/0x120541
+ * map to APU_DATA/APU_CODE without a LARB mask table.
+ */
+static const struct mtk_iommu_iova_region mt6878_multi_dom_apu[] = {
+	{ .iova_base = SZ_4K,		.size = (SZ_4G * 4ULL - SZ_4K) }, /* 0 APU_DATA */
+	{ .iova_base = SZ_4K,		.size = (SZ_512M - SZ_4K) },     /* 1 APU_SECURE */
+	/*
+	 * Keep the top 8 MiB of the 4 GiB boundary out of the allocator.
+	 * With the full 3 GiB region the first dma_alloc_coherent() lands on
+	 * IOVA 0xfffff000, whose end-of-range is 0xffffffff; that top page
+	 * faulted (translation fault, pa=0) in the T3 test. The plinius
+	 * mainline port used the same 3 GiB - 8 MiB aperture.
+	 */
+	{ .iova_base = SZ_1G,		.size = (SZ_1G * 3ULL - SZ_8M) }, /* 2 APU_CODE */
+	{ .iova_base = 0x106000000ULL,	.size = SZ_32M },                /* 3 LK_RESV */
+	{ .iova_base = SZ_512M,		.size = SZ_512M },               /* 4 APU_INVALID */
+};
+
+static const struct mtk_iommu_plat_data mt6878_data_apu = {
+	.m4u_plat       = M4U_MT6878,
+	.flags          = TLB_SYNC_EN | MTK_IOMMU_TYPE_APU | PGTABLE_PA_35_EN |
+			  IOVA_34_EN | HYP_MMU_TYPE2 | GET_DOM_ID_LEGACY,
+	.inv_sel_reg    = REG_MMU_INV_SEL_GEN2,
+	.banks_num      = 1,
+	.banks_enable   = {true},
+	.iova_region    = mt6878_multi_dom_apu,
+	.iova_region_nr = ARRAY_SIZE(mt6878_multi_dom_apu),
+	.hyp_tab_id     = 1,
+	.sec_type       = 1,
+	.larbid_remap   = {{0}, {1}, {2}, {3}, {4}, {5}, {6}, {7}},
 };
 
 static const struct mtk_iommu_plat_data mt8186_data_mm = {
@@ -1907,6 +2360,8 @@ static const struct of_device_id mtk_iommu_of_ids[] = {
 	{ .compatible = "mediatek,mt8167-m4u", .data = &mt8167_data},
 	{ .compatible = "mediatek,mt8173-m4u", .data = &mt8173_data},
 	{ .compatible = "mediatek,mt8183-m4u", .data = &mt8183_data},
+	{ .compatible = "mediatek,mt6878-apu-iommu",   .data = &mt6878_data_apu},
+	{ .compatible = "mediatek,mt6878-disp-iommu",  .data = &mt6878_data},
 	{ .compatible = "mediatek,mt8186-iommu-mm",    .data = &mt8186_data_mm}, /* mm: m4u */
 	{ .compatible = "mediatek,mt8188-iommu-infra", .data = &mt8188_data_infra},
 	{ .compatible = "mediatek,mt8188-iommu-vdo",   .data = &mt8188_data_vdo},

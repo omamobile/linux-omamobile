@@ -155,6 +155,7 @@ struct mtk_spi_compatible {
  * @dev:		Device pointer
  * @tx_dma:		DMA start for SPI-MEM TX
  * @rx_dma:		DMA start for SPI-MEM RX
+ * @tee_only:		Controller is owned by the secure world (skip CS/reset)
  */
 struct mtk_spi {
 	void __iomem *base;
@@ -175,6 +176,7 @@ struct mtk_spi {
 	struct device *dev;
 	dma_addr_t tx_dma;
 	dma_addr_t rx_dma;
+	bool tee_only;
 };
 
 static const struct mtk_spi_compatible mtk_common_compat;
@@ -184,6 +186,13 @@ static const struct mtk_spi_compatible mt2712_compat = {
 };
 
 static const struct mtk_spi_compatible mtk_ipm_compat = {
+	.enhance_timing = true,
+	.dma_ext = true,
+	.ipm_design = true,
+};
+
+static const struct mtk_spi_compatible mt6878_compat = {
+	.need_pad_sel = true,
 	.enhance_timing = true,
 	.dma_ext = true,
 	.ipm_design = true,
@@ -238,6 +247,9 @@ static const struct mtk_chip_config mtk_default_chip_info = {
 };
 
 static const struct of_device_id mtk_spi_of_match[] = {
+	{ .compatible = "mediatek,mt6878-spi-ipm",
+		.data = (void *)&mt6878_compat,
+	},
 	{ .compatible = "mediatek,spi-ipm",
 		.data = (void *)&mtk_ipm_compat,
 	},
@@ -1186,17 +1198,27 @@ static int mtk_spi_probe(struct platform_device *pdev)
 	host->auto_runtime_pm = true;
 	host->mode_bits = SPI_CPOL | SPI_CPHA | SPI_LSB_FIRST;
 
-	host->set_cs = mtk_spi_set_cs;
 	host->prepare_message = mtk_spi_prepare_message;
 	host->unprepare_message = mtk_spi_unprepare_message;
 	host->transfer_one = mtk_spi_transfer_one;
 	host->can_dma = mtk_spi_can_dma;
 	host->setup = mtk_spi_setup;
-	host->set_cs_timing = mtk_spi_set_hw_cs_timing;
 	host->use_gpio_descriptors = true;
 
 	mdata = spi_controller_get_devdata(host);
 	mdata->dev_comp = device_get_match_data(dev);
+	/*
+	 * Stock DT marks the secure-world owned controller "tee-only" (or
+	 * "mediatek,tee-only" for mainline DT).  Never install ->set_cs() or
+	 * ->set_cs_timing() there: SPI core calls them during device setup,
+	 * which would program the controller while the secure world owns it.
+	 */
+	mdata->tee_only = of_property_read_bool(dev->of_node, "tee-only") ||
+		of_property_read_bool(dev->of_node, "mediatek,tee-only");
+	if (!mdata->tee_only) {
+		host->set_cs = mtk_spi_set_cs;
+		host->set_cs_timing = mtk_spi_set_hw_cs_timing;
+	}
 
 	if (mdata->dev_comp->enhance_timing)
 		host->mode_bits |= SPI_CS_HIGH;
@@ -1220,6 +1242,10 @@ static int mtk_spi_probe(struct platform_device *pdev)
 		if (mdata->pad_num < 0)
 			return dev_err_probe(dev, -EINVAL,
 				"No 'mediatek,pad-select' property\n");
+		if (!mdata->pad_num || mdata->pad_num > SPI_DEVICE_CS_CNT_MAX)
+			return dev_err_probe(dev, -EINVAL,
+				"invalid 'mediatek,pad-select' count %d\n",
+				mdata->pad_num);
 
 		mdata->pad_sel = devm_kmalloc_array(dev, mdata->pad_num,
 						    sizeof(u32), GFP_KERNEL);
@@ -1235,6 +1261,8 @@ static int mtk_spi_probe(struct platform_device *pdev)
 						     "wrong pad-sel[%d]: %u\n",
 						     i, mdata->pad_sel[i]);
 		}
+
+		host->num_chipselect = mdata->pad_num;
 	}
 
 	platform_set_drvdata(pdev, host);
@@ -1302,10 +1330,6 @@ static int mtk_spi_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, -EINVAL,
 				"pad_num does not match num_chipselect(%d != %d)\n",
 				mdata->pad_num, host->num_chipselect);
-
-		if (!host->cs_gpiods && host->num_chipselect > 1)
-			return dev_err_probe(dev, -EINVAL,
-				"cs_gpios not specified and num_chipselect > 1\n");
 	}
 
 	if (mdata->dev_comp->dma_ext)
@@ -1346,24 +1370,25 @@ static void mtk_spi_remove(struct platform_device *pdev)
 	if (mdata->use_spimem && !completion_done(&mdata->spimem_done))
 		complete(&mdata->spimem_done);
 
-	ret = pm_runtime_get_sync(&pdev->dev);
-	if (ret < 0) {
-		dev_warn(&pdev->dev, "Failed to resume hardware (%pe)\n", ERR_PTR(ret));
-	} else {
-		/*
-		 * If pm runtime resume failed, clks are disabled and
-		 * unprepared. So don't access the hardware and skip clk
-		 * unpreparing.
-		 */
-		mtk_spi_reset(mdata);
+	if (!mdata->tee_only) {
+		ret = pm_runtime_get_sync(&pdev->dev);
+		if (ret < 0) {
+			dev_warn(&pdev->dev, "Failed to resume hardware (%pe)\n", ERR_PTR(ret));
+		} else {
+			/*
+			 * If pm runtime resume failed, clks are disabled and
+			 * unprepared. So don't access the hardware and skip clk
+			 * unpreparing.
+			 */
+			mtk_spi_reset(mdata);
 
-		if (mdata->dev_comp->no_need_unprepare) {
-			clk_unprepare(mdata->spi_clk);
-			clk_unprepare(mdata->spi_hclk);
+			if (mdata->dev_comp->no_need_unprepare) {
+				clk_unprepare(mdata->spi_clk);
+				clk_unprepare(mdata->spi_hclk);
+			}
 		}
+		pm_runtime_put_noidle(&pdev->dev);
 	}
-
-	pm_runtime_put_noidle(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
 }
 

@@ -9,9 +9,12 @@
 //
 
 #include <linux/cleanup.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/firmware.h>
 #include <linux/bitops.h>
+#include <linux/interrupt.h>
+#include <linux/module.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <sound/soc.h>
@@ -29,9 +32,36 @@ static const struct regmap_config aw88261_remap_config = {
 	.val_format_endian = REGMAP_ENDIAN_BIG,
 };
 
+/*
+ * Software maximum-gain ceiling for the PCM Playback Volume control and ACF
+ * profile values. The hardware allows 0 dB attenuation (control value 360),
+ * which has no headroom for the speaker protection firmware; clamp to -5 dB
+ * of attenuation by default and allow a board cap to lower it.
+ */
+static unsigned int aw88261_max_volume = AW88261_SAFE_MAX_VOL;
+module_param_named(max_volume, aw88261_max_volume, uint, 0444);
+MODULE_PARM_DESC(max_volume,
+		 "Maximum PCM Playback Volume control value (0-360, default 340)");
+
+static int aw88261_dev_stop(struct aw_device *aw_dev);
+
+static unsigned int aw88261_min_volume(void)
+{
+	unsigned int max = min_t(unsigned int, aw88261_max_volume,
+				 AW88261_CTL_MAX_VOL);
+
+	return AW88261_MUTE_VOL - max * 2;
+}
+
+static unsigned int aw88261_clamp_ctl_volume(unsigned int value)
+{
+	return clamp(value, aw88261_min_volume(),
+		     (unsigned int)AW88261_MUTE_VOL);
+}
+
 static void aw88261_dev_set_volume(struct aw_device *aw_dev, unsigned int value)
 {
-	unsigned int volume = min(value, (unsigned int)AW88261_MUTE_VOL);
+	unsigned int volume = aw88261_clamp_ctl_volume(value);
 
 	regmap_update_bits(aw_dev->regmap, AW88261_SYSCTRL2_REG,
 		~AW88261_VOL_MASK, DB_TO_REG_VAL(volume));
@@ -90,6 +120,34 @@ static void aw88261_dev_clear_int_status(struct aw_device *aw_dev)
 	regmap_read(aw_dev->regmap, AW88261_SYSINT_REG, &int_status);
 
 	dev_dbg(aw_dev->dev, "read interrupt reg = 0x%04x", int_status);
+}
+
+/* Handle the active-high fault line from the irq-gpio property. */
+static irqreturn_t aw88261_irq_thread(int irq, void *data)
+{
+	struct aw88261 *aw88261 = data;
+	struct aw_device *aw_dev = aw88261->aw_pa;
+	unsigned int int_status = 0, sysst = 0;
+	int ret;
+
+	ret = regmap_read(aw_dev->regmap, AW88261_SYSINT_REG, &int_status);
+	if (ret) {
+		dev_err(aw_dev->dev, "failed to read SYSINT in IRQ: %d\n", ret);
+		return IRQ_HANDLED;
+	}
+	if (!int_status)
+		return IRQ_NONE;
+
+	regmap_read(aw_dev->regmap, AW88261_SYSST_REG, &sysst);
+	dev_err(aw_dev->dev,
+		"fault interrupt: SYSINT=0x%04x SYSST=0x%04x\n",
+		int_status, sysst);
+
+	guard(mutex)(&aw88261->lock);
+	aw88261_dev_clear_int_status(aw_dev);
+	aw88261_dev_stop(aw_dev);
+
+	return IRQ_HANDLED;
 }
 
 static int aw88261_dev_get_iis_status(struct aw_device *aw_dev)
@@ -423,7 +481,7 @@ static int aw88261_dev_reg_update(struct aw88261 *aw88261,
 		return ret;
 
 	if (aw_dev->prof_cur != aw_dev->prof_index)
-		vol_desc->ctl_volume = 0;
+		vol_desc->ctl_volume = aw88261_clamp_ctl_volume(0);
 
 	/* keep min volume */
 	aw88261_dev_set_volume(aw_dev, vol_desc->mute_volume);
@@ -1003,6 +1061,7 @@ static int aw88261_volume_set(struct snd_kcontrol *kcontrol,
 		return -EINVAL;
 
 	value = AW88261_MUTE_VOL - (value * 2);
+	value = aw88261_clamp_ctl_volume(value);
 
 	if (vol_desc->ctl_volume != value) {
 		vol_desc->ctl_volume = value;
@@ -1158,7 +1217,7 @@ static int aw88261_request_firmware_file(struct aw88261 *aw88261)
 
 	ret = device_property_read_string(aw88261->aw_pa->dev, "firmware-name", &fw_name);
 	if (ret)
-		fw_name = AW88261_ACF_FILE;
+		fw_name = aw88261->legacy_compat ? AW882XX_ACF_FILE : AW88261_ACF_FILE;
 
 	ret = request_firmware(&cont, fw_name, aw88261->aw_pa->dev);
 	if (ret)
@@ -1232,7 +1291,9 @@ static void aw88261_parse_channel_dt(struct aw88261 *aw88261)
 	struct device_node *np = aw_dev->dev->of_node;
 	u32 channel_value = AW88261_DEV_DEFAULT_CH;
 
-	of_property_read_u32(np, "awinic,audio-channel", &channel_value);
+	if (of_property_read_u32(np, "awinic,audio-channel", &channel_value) &&
+	    of_property_read_u32(np, "sound-channel", &channel_value))
+		channel_value = AW88261_DEV_DEFAULT_CH;
 	aw88261->phase_sync = of_property_read_bool(np, "awinic,sync-flag");
 
 	aw_dev->channel = channel_value;
@@ -1244,8 +1305,8 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	unsigned int chip_id;
 	int ret;
 
-	ret = devm_regulator_get_enable(&i2c->dev, "dvdd");
-	if (ret)
+	ret = devm_regulator_get_enable_optional(&i2c->dev, "dvdd");
+	if (ret && ret != -ENODEV)
 		return dev_err_probe(&i2c->dev, ret, "Failed to enable dvdd supply\n");
 
 	/* read chip id */
@@ -1276,7 +1337,8 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 	aw_dev->prof_info.prof_type = AW88395_DEV_NONE_TYPE_ID;
 	aw_dev->channel = 0;
 	aw_dev->fw_status = AW88261_DEV_FW_FAILED;
-	aw_dev->volume_desc.ctl_volume = AW88261_CTL_DEFAULT_VOL;
+	aw_dev->volume_desc.ctl_volume =
+		aw88261_clamp_ctl_volume(AW88261_CTL_DEFAULT_VOL);
 	aw_dev->volume_desc.mute_volume = AW88261_MUTE_VOL;
 	aw88261_parse_channel_dt(aw88261);
 
@@ -1286,7 +1348,8 @@ static int aw88261_init(struct aw88261 *aw88261, struct i2c_client *i2c, struct 
 static int aw88261_i2c_probe(struct i2c_client *i2c)
 {
 	struct aw88261 *aw88261;
-	int ret;
+	struct gpio_desc *irq_gpio;
+	int ret, irq;
 
 	if (!i2c_check_functionality(i2c->adapter, I2C_FUNC_I2C))
 		return dev_err_probe(&i2c->dev, -ENXIO, "check_functionality failed");
@@ -1307,6 +1370,8 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
 	aw88261->rxr_slotvld_mask = 1 << AW88261_I2S_RXR_SLOTVLD_START_BIT;
 
 	mutex_init(&aw88261->lock);
+	aw88261->legacy_compat =
+		of_device_is_compatible(i2c->dev.of_node, "awinic,aw882xx-smartpa");
 
 	i2c_set_clientdata(i2c, aw88261);
 
@@ -1321,6 +1386,25 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
 	if (ret)
 		return ret;
 
+	irq_gpio = devm_gpiod_get_optional(&i2c->dev, "irq", GPIOD_IN);
+	if (IS_ERR(irq_gpio))
+		return dev_err_probe(&i2c->dev, PTR_ERR(irq_gpio),
+				     "failed to get irq-gpio\n");
+	if (irq_gpio) {
+		irq = gpiod_to_irq(irq_gpio);
+		if (irq < 0)
+			return dev_err_probe(&i2c->dev, irq,
+					     "failed to map irq-gpio IRQ\n");
+		ret = devm_request_threaded_irq(&i2c->dev, irq, NULL,
+						aw88261_irq_thread,
+						IRQF_ONESHOT |
+						IRQF_TRIGGER_HIGH,
+						dev_name(&i2c->dev), aw88261);
+		if (ret)
+			return dev_err_probe(&i2c->dev, ret,
+					     "failed to request irq-gpio IRQ\n");
+	}
+
 	ret = devm_snd_soc_register_component(&i2c->dev,
 			&soc_codec_dev_aw88261,
 			aw88261_dai, ARRAY_SIZE(aw88261_dai));
@@ -1332,12 +1416,15 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
 
 static const struct i2c_device_id aw88261_i2c_id[] = {
 	{ .name = "aw88261" },
+	/* Downstream Motorola/Awinic name used by the oulu DT. */
+	{ .name = "aw882xx-smartpa" },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, aw88261_i2c_id);
 
 static const struct of_device_id aw88261_of_table[] = {
 	{ .compatible = "awinic,aw88261" },
+	{ .compatible = "awinic,aw882xx-smartpa" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, aw88261_of_table);

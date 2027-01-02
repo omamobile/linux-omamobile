@@ -1,0 +1,598 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * SM7125 Samsung Galaxy Tab S6 Lite (2022) (gta4xlve) device tree
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/clock/qcom,camcc-sc7180.h>
+#include <dt-bindings/phy/phy-qcom-qusb2.h>
+#include <dt-bindings/firmware/qcom,scm.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+#include "sm7125-samsung-common.dtsi"
+
+/ {
+	model = "Samsung Galaxy Tab S6 Lite (2022)";
+	compatible = "samsung,gta4xlve", "qcom,sm7125";
+
+	chassis-type = "tablet";
+
+	/* must match the stock bootloader's DTB selection ids */
+	qcom,board-id = <0x22 0x0>;
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer: framebuffer@9c000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0x9c000000 0x0 0x1700000>;
+			width = <1200>;
+			height = <2000>;
+			stride = <(1200 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		cont_splash_mem: cont-splash@9c000000 {
+			reg = <0x0 0x9c000000 0x0 0x1700000>;
+			no-map;
+		};
+
+		rmtfs_mem: memory@f3700000 {
+			compatible = "qcom,rmtfs-mem";
+			reg = <0 0xf3700000 0 0x202000>;
+			qcom,use-guard-pages;
+			no-map;
+
+			qcom,client-id = <1>;
+			/*
+			 * Without this the region is never handed to the modem
+			 * through SCM, and its first write there faults in
+			 * TrustZone and resets the device.
+			 */
+			qcom,vmid = <QCOM_SCM_VMID_MSS_MSA>;
+		};
+	};
+};
+
+&bluetooth {
+	/*
+	 * Not the wcn3988 inherited from a72q: this tablet carries a WCN3991.
+	 * The running stock firmware reports BTFM.CHE.3.2.0 and loads
+	 * qca/crbtfw32.tlv, and /vendor/firmware ships crnv32u.bin -- the "u"
+	 * NVM variant btqca only picks for the WCN3991 soc id. With the wrong
+	 * compatible the driver looks for apbtfw32.tlv, which does not exist.
+	 */
+	compatible = "qcom,wcn3991-bt";
+};
+
+&{/gpio-keys} {
+	/*
+	 * This tablet has two hall sensors and the one inherited from a72q is
+	 * the wrong one. Downstream splits them: "hall" (event 0x0 = SW_LID) is
+	 * the book cover on TLMM 93, while "hall_wacom" on pm6150_gpios 10
+	 * senses the magnetically attached S Pen. Reporting the pen sensor as
+	 * SW_LID leaves the lid permanently "closed", so elogind suspends the
+	 * tablet ~30 s after every resume and USB drops with it.
+	 */
+	pinctrl-0 = <&key_vol_up_default>, <&hall_cover_default>;
+};
+
+&{/gpio-keys/event-hall-sensor} {
+	gpios = <&tlmm 93 GPIO_ACTIVE_LOW>;
+};
+
+&display_panel {
+	compatible = "boe,tv104wum";
+
+	/*
+	 * sm7125-samsung-common.dtsi defines AMOLED supplies and an active-low
+	 * reset-gpios on TLMM GPIO8. Keeping reset-gpios alongside enable-gpios
+	 * on the same pin triggers gpiolib-shared (consumer=shared) and defers
+	 * panel-himax-hx83102 indefinitely.
+	 */
+	/delete-property/ reset-gpios;
+	/delete-property/ vddio-supply;
+	/delete-property/ vci-supply;
+
+	pp1800-supply = <&vreg_l13a_1p8>;
+	avdd-supply = <&lcd_bias_vp>;
+	avee-supply = <&lcd_bias_vn>;
+
+	enable-gpios = <&tlmm 8 GPIO_ACTIVE_HIGH>;
+
+	status = "okay";
+};
+
+&mdss {
+	/*
+	 * Reset MDSS on probe so bootloader continuous-splash state does not
+	 * leave disp_cc_mdss_pclk0_clk_src wedged or DSI_CTRL_ENABLE stuck in
+	 * video-busy mode during panel-himax-hx83102 DCS initialization.
+	 */
+	resets = <&dispcc DISP_CC_MDSS_CORE_BCR>;
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/sm7125/gta4xlve/a615_zap.mbn";
+};
+
+&i2c2 {
+	status = "okay";
+
+	/*
+	 * LCD bias converter. Its AVDD/AVEE outputs are register values that
+	 * reset to the part's defaults whenever its enable pin drops, so the
+	 * panel cannot just switch a fixed regulator on this pin -- the rails
+	 * have to be programmed. Downstream writes 0x08 (+/-5.5 V) to VBST, VP
+	 * and VN on every panel power-on; mainline never did, which left the
+	 * panel running out of spec.
+	 */
+	lcd_bias: regulator@29 {
+		compatible = "isil,isl98608";
+		reg = <0x29>;
+
+		enable-gpios = <&tlmm 55 GPIO_ACTIVE_HIGH>;
+
+		regulators {
+			lcd_bias_vp: vp {
+				regulator-name = "lcd_avdd";
+				regulator-min-microvolt = <5500000>;
+				regulator-max-microvolt = <5500000>;
+			};
+
+			lcd_bias_vn: vn {
+				regulator-name = "lcd_avee";
+				regulator-min-microvolt = <5500000>;
+				regulator-max-microvolt = <5500000>;
+			};
+		};
+	};
+};
+
+&ipa {
+	status = "okay";
+	firmware-name = "qcom/sm7125/gta4xlve/ipa_fws.mbn";
+};
+
+&remoteproc_adsp {
+	status = "okay";
+	firmware-name = "qcom/sm7125/gta4xlve/adsp.mbn";
+};
+
+&remoteproc_cdsp {
+	status = "okay";
+	firmware-name = "qcom/sm7125/gta4xlve/cdsp.mbn";
+};
+
+/*
+ * This tablet has no cellular modem, but the WCN3990 WLAN firmware runs on the
+ * modem subsystem, so it has to be brought up for Wi-Fi to work at all.
+ */
+&remoteproc_mpss {
+	status = "okay";
+	firmware-name = "qcom/sm7125/gta4xlve/modem.mbn";
+};
+
+&sound {
+	model = "Galaxy Tab S6 Lite";
+};
+
+/*
+ * a72q carries an STMicro touchscreen on i2c7; this tablet has none there.
+ * Its controller is a Himax hx83102e on SPI, described below.
+ */
+/delete-node/ &tsp_stm;
+
+/*
+ * a72q puts the speaker amplifiers on a bit-banged bus on TLMM 88/89. On this
+ * tablet those pins carry a grip sensor (isg6320, no mainline driver) and the
+ * amplifiers sit on the real QUP0 SE0 controller: fragment@105 of the stock
+ * DTBO targets &qupv3_se0_i2c, which is i2c@880000 on gpio34/gpio35. Scanning
+ * the bit-banged bus found only the grip sensor at 0x28 and nothing at all at
+ * 0x4c/0x4d, which is why every amplifier register access returned -ENXIO.
+ */
+/delete-node/ &i2c_18;
+
+/ {
+	aliases {
+		/delete-property/ i2c18;
+	};
+};
+
+&i2c0 {
+	status = "okay";
+
+	/* Both amplifiers are released by the same line, ti,reset-gpio downstream. */
+	speaker_right: codec@4c {
+		compatible = "ti,tas2562";
+		reg = <0x4c>;
+		#sound-dai-cells = <0>;
+		shutdown-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Right";
+		ti,imon-slot-no = <0>;
+		ti,vmon-slot-no = <1>;
+	};
+
+	speaker_left: codec@4d {
+		compatible = "ti,tas2562";
+		reg = <0x4d>;
+		#sound-dai-cells = <0>;
+		shutdown-gpios = <&tlmm 94 GPIO_ACTIVE_HIGH>;
+		sound-name-prefix = "Left";
+		ti,imon-slot-no = <0>;
+		ti,vmon-slot-no = <1>;
+	};
+};
+
+&sound {
+	i2s-dai-link {
+		codec {
+			sound-dai = <&speaker_right>, <&speaker_left>;
+		};
+	};
+};
+
+/*
+ * a72q drives the amplifiers on SD0. Here the stock DTBO says
+ * qcom,msm-mi2s-rx-lines = <0x02>, i.e. BIT(1) -- playback goes out on SD1,
+ * while SD0 carries the amplifiers' current/voltage sense back in.
+ */
+&q6afedai {
+	dai@127 {
+		qcom,sd-lines = <1>;
+	};
+};
+
+&spi6 {
+	/*
+	 * The controller wants chip select held low across the two transfers
+	 * of a read, so drive it from a GPIO rather than the GENI hardware
+	 * chip select, which is what the vendor driver does as well.
+	 */
+	pinctrl-0 = <&qup_spi6_spi>, <&qup_spi6_cs_gpio>;
+	cs-gpios = <&tlmm 62 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen@0 {
+		compatible = "samsung,gta4xlve-hx83102e", "himax,hx83102e";
+		reg = <0>;
+		spi-max-frequency = <7000000>;
+
+		/* The vendor driver fixes this chip to edge trigger (SEC_FIX_INT_EDGE). */
+		interrupts-extended = <&tlmm 9 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&tlmm 32 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&tsp_int_default>;
+
+		touchscreen-size-x = <1200>;
+		touchscreen-size-y = <2000>;
+	};
+};
+
+&tlmm {
+	/*
+	 * a72q reserves gpio59-62; on this tablet they are the touchscreen's
+	 * SPI bus and nothing else claims them, downstream included.
+	 */
+	/delete-property/ gpio-reserved-ranges;
+
+	hall_cover_default: hall-cover-default-state {
+		pins = "gpio93";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	tsp_int_default: tsp-int-default-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&venus {
+	firmware-name = "qcom/sm7125/gta4xlve/venus.mbn";
+};
+
+&usb_1_dwc3 {
+	/* USB2 LPM (L1) in gadget mode causes link drops, as on the vendor kernel */
+	snps,usb2-gadget-lpm-disable;
+	snps,has-lpm-erratum;
+	snps,hird-threshold = /bits/ 8 <0x10>;
+};
+
+&usb_1_hsphy {
+	/* PHY tuning taken from the vendor device tree (TUNE1/TUNE2/IMP_CTRL1/BIAS_CTRL2) */
+	qcom,preemphasis-level = <QUSB2_V2_PREEMPHASIS_15_PERCENT>;
+	qcom,preemphasis-width = <QUSB2_V2_PREEMPHASIS_WIDTH_HALF_BIT>;
+	qcom,hsdisc-trim-value = <3>;
+	qcom,imp-res-offset-value = <0x08>;
+	qcom,bias-ctrl-value = <0x16>;
+};
+
+/ {
+	battery: battery {
+		compatible = "simple-battery";
+		charge-full-design-microamp-hours = <7040000>;
+		energy-full-design-microwatt-hours = <27170000>;
+		voltage-min-design-microvolt = <3400000>;
+		voltage-max-design-microvolt = <4400000>;
+	};
+};
+
+&i2c4 {
+	sm5714-fg@71 {
+		monitored-battery = <&battery>;
+		io-channels = <&pm6150_adc ADC5_AMUX_THM3_100K_PU>;
+		io-channel-names = "battery-temperature";
+		/* Actual SM-P613 recovery table: raw ADC code, 0.1 degrees C. */
+		siliconmitus,battery-temperature-table =
+			<2078 900>,
+			<2363 850>,
+			<2741 800>,
+			<3214 750>,
+			<3780 700>,
+			<4463 650>,
+			<5263 600>,
+			<6277 550>,
+			<7381 500>,
+			<8575 450>,
+			<9863 400>,
+			<11211 350>,
+			<12783 300>,
+			<14440 250>,
+			<15936 200>,
+			<17688 150>,
+			<19353 100>,
+			<20894 50>,
+			<22168 0>,
+			<23518 (-50)>,
+			<24622 (-100)>,
+			<25594 (-150)>,
+			<26567 (-200)>;
+	};
+};
+
+/* No inherited phone charging policy; charging is managed/read-only for now. */
+&i2c4 {
+	sm5714-charger@49 {
+		/delete-property/ siliconmitus,enable-autostop;
+		/delete-property/ siliconmitus,input-current-limit;
+		/delete-property/ siliconmitus,charging-current;
+		/delete-property/ siliconmitus,topoff-current;
+	};
+};
+
+/* Match the actual battery thermistor channel's reference and settle time. */
+&pm6150_adc {
+	channel@4f {
+		reg = <ADC5_AMUX_THM3_100K_PU>;
+		label = "battery_thermistor";
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+	};
+};
+
+/* Wacom W9021 S Pen digitizer on the qup i2c7 bus. */
+&i2c7 {
+	status = "okay";
+
+	digitizer@56 {
+		compatible = "wacom,w9021";
+		reg = <0x56>;
+
+		interrupts-extended = <&tlmm 66 IRQ_TYPE_LEVEL_LOW>;
+		flash-mode-gpios = <&tlmm 67 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&vreg_l7c_3p0>;
+
+		touchscreen-x-mm = <226>;
+		touchscreen-y-mm = <136>;
+		touchscreen-inverted-y;
+		touchscreen-swapped-x-y;
+	};
+};
+
+/*
+ * Front camera: GalaxyCore GC5035 on CCI bus 1, CSIPHY2 (two lanes) and VFE.
+ * The camera I/O supply (PM6150 LDO18) is 1.8 V on this board; the shared
+ * regulator node allows up to 3.3 V.
+ */
+&vreg_l18a_3p0 {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/ {
+	fcam_avdd: regulator-fcam-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "fcam_avdd";
+		gpio = <&tlmm 63 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <300>;
+	};
+
+	fcam_dvdd: regulator-fcam-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "fcam_dvdd";
+		gpio = <&tlmm 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <300>;
+	};
+};
+
+&tlmm {
+	cci_default: cci-default-state {
+		pins = "gpio17", "gpio18", "gpio19", "gpio20";
+		function = "cci_i2c";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cci_sleep: cci-sleep-state {
+		pins = "gpio17", "gpio18", "gpio19", "gpio20";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fcam_mclk: fcam-mclk-state {
+		pins = "gpio23";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+};
+
+&{/soc@0} {
+	cci@ac4a000 {
+		compatible = "qcom,sc7180-cci", "qcom,msm8996-cci";
+		reg = <0 0x0ac4a000 0 0x1000>;
+		interrupts = <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+		/*
+		 * No camnoc_axi: that clock only starts with a bandwidth vote,
+		 * and this controller has no traffic on the camera NoC.
+		 */
+		clocks = <&camcc CAM_CC_SOC_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CCI_0_CLK>;
+		clock-names = "soc_ahb", "cpas_ahb", "cci";
+		assigned-clocks = <&camcc CAM_CC_CCI_0_CLK>;
+		assigned-clock-rates = <37500000>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cci_default>;
+		pinctrl-1 = <&cci_sleep>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* The rear camera's bus. i2c-qcom-cci crashes in probe without bus 0. */
+		i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@37 {
+				compatible = "galaxycore,gc5035";
+				reg = <0x37>;
+				clocks = <&camcc CAM_CC_MCLK4_CLK>;
+				reset-gpios = <&tlmm 21 GPIO_ACTIVE_LOW>;
+				iovdd-supply = <&vreg_l18a_3p0>;
+				avdd21-supply = <&fcam_avdd>;
+				dvdd12-supply = <&fcam_dvdd>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&fcam_mclk>;
+				power-domains = <&camcc TITAN_TOP_GDSC>;
+				orientation = <0>;
+				/* The owner saw the picture upside down with
+				 * the stock value, 270. */
+				rotation = <90>;
+
+				port {
+					fcam_out: endpoint {
+						remote-endpoint = <&csiphy2_in>;
+						data-lanes = <1 2>;
+						link-frequencies = /bits/ 64 <438000000>;
+					};
+				};
+			};
+		};
+	};
+
+	isp@acb3000 {
+		compatible = "qcom,sc7180-camss";
+		reg = <0 0x0acb3000 0 0x1000>,
+		      <0 0x0acba000 0 0x1000>,
+		      <0 0x0acc8000 0 0x1000>,
+		      <0 0x0ac65000 0 0x1000>,
+		      <0 0x0ac66000 0 0x1000>,
+		      <0 0x0ac67000 0 0x1000>,
+		      <0 0x0acaf000 0 0x4000>,
+		      <0 0x0acb6000 0 0x4000>,
+		      <0 0x0acc4000 0 0x4000>;
+		reg-names = "csid0", "csid1", "csid2",
+			    "csiphy0", "csiphy1", "csiphy2",
+			    "vfe0", "vfe1", "vfe_lite";
+		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 473 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 472 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "csid0", "csid1", "csid2",
+				  "csiphy0", "csiphy1", "csiphy2",
+				  "vfe0", "vfe1", "vfe_lite";
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_0_CSID_CLK>,
+			 <&camcc CAM_CC_IFE_1_CSID_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>,
+			 <&camcc CAM_CC_CSIPHY0_CLK>,
+			 <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY1_CLK>,
+			 <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY2_CLK>,
+			 <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
+			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&camcc CAM_CC_SOC_AHB_CLK>,
+			 <&camcc CAM_CC_IFE_0_CLK>,
+			 <&camcc CAM_CC_IFE_0_AXI_CLK>,
+			 <&camcc CAM_CC_IFE_0_CPHY_RX_CLK>,
+			 <&camcc CAM_CC_IFE_1_CLK>,
+			 <&camcc CAM_CC_IFE_1_AXI_CLK>,
+			 <&camcc CAM_CC_IFE_1_CPHY_RX_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>;
+		clock-names = "camnoc_axi", "cpas_ahb", "csi0", "csi1", "csi2",
+			      "csiphy0", "csiphy0_timer", "csiphy1", "csiphy1_timer",
+			      "csiphy2", "csiphy2_timer", "gcc_camera_axi", "soc_ahb",
+			      "vfe0", "vfe0_axi", "vfe0_cphy_rx",
+			      "vfe1", "vfe1_axi", "vfe1_cphy_rx",
+			      "vfe_lite", "vfe_lite_cphy_rx";
+		interconnects = <&gem_noc MASTER_APPSS_PROC 0 &config_noc SLAVE_CAMERA_CFG 0>,
+				<&mmss_noc MASTER_CAMNOC_HF0 0 &mc_virt SLAVE_EBI1 0>;
+		interconnect-names = "ahb", "hf_0";
+		iommus = <&apps_smmu 0x820 0x0>, <&apps_smmu 0x840 0x0>, <&apps_smmu 0x860 0x0>;
+		power-domains = <&camcc IFE_0_GDSC>, <&camcc IFE_1_GDSC>, <&camcc TITAN_TOP_GDSC>;
+		power-domain-names = "ife0", "ife1", "top";
+		resets = <&camcc CAM_CC_CAMNOC_BCR>;
+		vdda-phy-supply = <&vreg_l4a_0p9>;
+		vdda-pll-supply = <&vreg_l3c_1p2>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@2 {
+				reg = <2>;
+
+				csiphy2_in: endpoint {
+					clock-lanes = <7>;
+					data-lanes = <0 1>;
+					remote-endpoint = <&fcam_out>;
+				};
+			};
+		};
+	};
+};

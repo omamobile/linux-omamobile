@@ -1077,11 +1077,15 @@ properties:
 
       - items:
           - enum:
+<<<<<<< HEAD
               - motorola,cusco
           - const: qcom,sm6450
 
       - items:
           - enum:
+=======
+              - samsung,gta4xlve
+>>>>>>> df62c56e6 (arm64: dts: qcom: gta4xlve: bring the board nodes to the tested state)
               - xiaomi,curtana
               - xiaomi,joyeuse
           - const: qcom,sm7125

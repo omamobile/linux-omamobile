@@ -122,7 +122,6 @@
 / {
 	fingerprint_goodix: fingerprint-goodix {
 		compatible = "goodix,goodix-fp";
-		netlink-event = <30>;
 		interrupt-parent = <&oulu_pio>;
 		interrupts = <8 IRQ_TYPE_EDGE_RISING>;
 		reset-gpios = <&oulu_pio 155 GPIO_ACTIVE_LOW>;

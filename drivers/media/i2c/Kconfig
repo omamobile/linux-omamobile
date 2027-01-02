@@ -278,6 +278,16 @@ config VIDEO_IMX386
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx386.
 
+config VIDEO_IMX363
+	tristate "Sony IMX363 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX363 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx363.
+
 config VIDEO_IMX412
 	tristate "Sony IMX412 sensor support"
 	depends on OF
@@ -948,6 +958,21 @@ config VIDEO_AK7375
 	  AK7375 is a 12 bit DAC with 120mA output current sink
 	  capability. This is designed for linear control of
 	  voice coil motors, controlled via I2C serial interface.
+
+config VIDEO_LC898219XI
+	tristate "LC898219XI lens voice coil support"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_ASYNC
+	select V4L2_CCI_I2C
+	help
+	  This is a driver for the onsemi LC898219XI camera lens voice coil
+	  driver. It holds the lens at the wanted position with a Hall
+	  sensor and is controlled over I2C.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called lc898219xi.
 
 config VIDEO_DW9714
 	tristate "DW9714 lens voice coil support"

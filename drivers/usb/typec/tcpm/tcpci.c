@@ -678,6 +678,8 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 		ret = tcpci->data->init(tcpci, tcpci->data);
 		if (ret < 0)
 			return ret;
+		if (ret > 0)	/* the driver has set up the chip itself */
+			return 0;
 	}
 
 	/* Clear all events */

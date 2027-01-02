@@ -476,9 +476,10 @@ static int tcpci_init(struct tcpci *tcpci, struct tcpci_data *data)
 {
 	/*
 	 * Generic TCPCI overwrites the regs once this driver initializes
-	 * them. Prevent this by returning -1.
+	 * them.  Tell tcpci_init() the chip is already set up by returning a
+	 * positive value; negative values are reserved for real errors.
 	 */
-	return -1;
+	return 1;
 }
 
 static void max_tcpci_check_contaminant(struct tcpci *tcpci, struct tcpci_data *tdata)

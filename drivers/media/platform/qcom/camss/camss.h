@@ -10,6 +10,7 @@
 #ifndef QC_MSM_CAMSS_H
 #define QC_MSM_CAMSS_H
 
+#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/types.h>
 #include <media/v4l2-async.h>
@@ -84,6 +85,7 @@ enum camss_version {
 	CAMSS_2290,
 	CAMSS_6150,
 	CAMSS_6350,
+	CAMSS_7180,
 	CAMSS_7280,
 	CAMSS_8x16,
 	CAMSS_8x39,
@@ -137,6 +139,8 @@ struct camss {
 	struct device *genpd;
 	struct device_link *genpd_link;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
+	struct reset_control *noc_reset;
+	struct clk_bulk_data noc_clks[4];
 	const struct camss_resources *res;
 };
 

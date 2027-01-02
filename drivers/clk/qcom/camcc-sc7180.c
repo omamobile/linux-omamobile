@@ -1622,6 +1622,10 @@ static const struct regmap_config cam_cc_sc7180_regmap_config = {
 	.fast_io = true,
 };
 
+static const struct qcom_reset_map cam_cc_sc7180_resets[] = {
+	[CAM_CC_CAMNOC_BCR] = { 0xb120 },
+};
+
 static const struct qcom_cc_desc cam_cc_sc7180_desc = {
 	.config = &cam_cc_sc7180_regmap_config,
 	.clk_hws = cam_cc_sc7180_hws,
@@ -1630,6 +1634,8 @@ static const struct qcom_cc_desc cam_cc_sc7180_desc = {
 	.num_clks = ARRAY_SIZE(cam_cc_sc7180_clocks),
 	.gdscs = cam_cc_sc7180_gdscs,
 	.num_gdscs = ARRAY_SIZE(cam_cc_sc7180_gdscs),
+	.resets = cam_cc_sc7180_resets,
+	.num_resets = ARRAY_SIZE(cam_cc_sc7180_resets),
 };
 
 static const struct of_device_id cam_cc_sc7180_match_table[] = {

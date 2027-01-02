@@ -398,7 +398,7 @@ static void ufshcd_disable_intr(struct ufs_hba *hba, u32 intrs)
 
 static void ufshcd_configure_wb(struct ufs_hba *hba)
 {
-	if (!ufshcd_is_wb_allowed(hba))
+	if ((hba->quirks & UFSHCD_QUIRK_READ_ONLY) || !ufshcd_is_wb_allowed(hba))
 		return;
 
 	ufshcd_wb_toggle(hba, true);
@@ -2509,7 +2509,7 @@ int ufshcd_copy_query_response(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
  *
  * Return: 0 on success, negative on error.
  */
-static inline int ufshcd_hba_capabilities(struct ufs_hba *hba)
+static inline int ufshcd_hba_capabilities(struct ufs_hba *hba, bool link_only)
 {
 	int err;
 
@@ -2526,10 +2526,12 @@ static inline int ufshcd_hba_capabilities(struct ufs_hba *hba)
 		hba->nortt = FIELD_GET(MASK_NUMBER_OUTSTANDING_RTT, hba->capabilities) + 1;
 
 	/* Read crypto capabilities */
-	err = ufshcd_hba_init_crypto_capabilities(hba);
-	if (err) {
-		dev_err(hba->dev, "crypto setup failed\n");
-		return err;
+	if (!link_only) {
+		err = ufshcd_hba_init_crypto_capabilities(hba);
+		if (err) {
+			dev_err(hba->dev, "crypto setup failed\n");
+			return err;
+		}
 	}
 
 	/*
@@ -3085,6 +3087,37 @@ static int ufshcd_init_cmd_priv(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	return 0;
 }
 
+static bool ufshcd_is_write_cmd(const struct scsi_cmnd *cmd)
+{
+	if (cmd->sc_data_direction == DMA_TO_DEVICE)
+		return true;
+
+	switch (cmd->cmnd[0]) {
+	case FORMAT_UNIT:
+	case ERASE:
+	case SYNCHRONIZE_CACHE:
+	case SYNCHRONIZE_CACHE_16:
+	case UNMAP:
+	case SANITIZE:
+	case WRITE_6:
+	case WRITE_10:
+	case WRITE_12:
+	case WRITE_16:
+	case WRITE_VERIFY:
+	case WRITE_VERIFY_12:
+	case WRITE_VERIFY_16:
+	case WRITE_SAME:
+	case WRITE_SAME_16:
+	case WRITE_BUFFER:
+	case PERSISTENT_RESERVE_OUT:
+	case SECURITY_PROTOCOL_OUT:
+	case ZBC_OUT:
+		return true;
+	default:
+		return false;
+	}
+}
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3139,6 +3172,13 @@ static enum scsi_qc_status ufshcd_queuecommand(struct Scsi_Host *host,
 		goto out;
 	case UFSHCD_STATE_ERROR:
 		set_host_byte(cmd, DID_ERROR);
+		scsi_done(cmd);
+		goto out;
+	}
+
+	if (unlikely((hba->quirks & UFSHCD_QUIRK_READ_ONLY) &&
+		     ufshcd_is_write_cmd(cmd))) {
+		scsi_build_sense(cmd, 0, DATA_PROTECT, 0x27, 0x00);
 		scsi_done(cmd);
 		goto out;
 	}
@@ -5332,10 +5372,11 @@ static int ufshcd_validate_link_params(struct ufs_hba *hba)
 /**
  * ufshcd_link_startup - Initialize unipro link startup
  * @hba: per adapter instance
+ * @enable_queues: Make the host controller operational for command transfer
  *
  * Return: 0 for success, non-zero in case of failure.
  */
-static int ufshcd_link_startup(struct ufs_hba *hba)
+static int ufshcd_link_startup(struct ufs_hba *hba, bool enable_queues)
 {
 	int ret;
 	int retries = DME_LINKSTARTUP_RETRIES;
@@ -5352,6 +5393,12 @@ static int ufshcd_link_startup(struct ufs_hba *hba)
 link_startup:
 	do {
 		ufshcd_vops_link_startup_notify(hba, PRE_CHANGE);
+
+		ret = ufshcd_vops_prepare_link_startup(hba);
+		if (ret) {
+			ufshcd_update_evt_hist(hba, UFS_EVT_LINK_STARTUP_FAIL, (u32)ret);
+			goto out;
+		}
 
 		ret = ufshcd_dme_link_startup(hba);
 
@@ -5413,7 +5460,8 @@ link_startup:
 
 	/* Clear UECPA once due to LINERESET has happened during LINK_STARTUP */
 	ufshcd_readl(hba, REG_UIC_ERROR_CODE_PHY_ADAPTER_LAYER);
-	ret = ufshcd_make_hba_operational(hba);
+	if (enable_queues)
+		ret = ufshcd_make_hba_operational(hba);
 out:
 	if (ret)
 		dev_err(hba->dev, "link startup failed %d\n", ret);
@@ -5653,6 +5701,11 @@ static int ufshcd_sdev_configure(struct scsi_device *sdev,
 	 * resume, causing more messages and so on.
 	 */
 	sdev->silence_suspend = 1;
+
+	if (hba->quirks & UFSHCD_QUIRK_READ_ONLY) {
+		sdev->force_read_only = 1;
+		sdev->no_write_same = 1;
+	}
 
 	if (hba->vops && hba->vops->config_scsi_dev)
 		hba->vops->config_scsi_dev(sdev);
@@ -6303,6 +6356,9 @@ out:
  */
 static void ufshcd_force_reset_auto_bkops(struct ufs_hba *hba)
 {
+	if (hba->quirks & UFSHCD_QUIRK_READ_ONLY)
+		return;
+
 	if (ufshcd_keep_autobkops_enabled_except_suspend(hba)) {
 		hba->auto_bkops_enabled = false;
 		hba->ee_ctrl_mask |= MASK_EE_URGENT_BKOPS;
@@ -9165,12 +9221,19 @@ void ufshcd_parse_dev_ref_clk_freq(struct ufs_hba *hba, struct clk *refclk)
 		dev_err(hba->dev,
 		"invalid ref_clk setting = %ld\n", freq);
 }
+EXPORT_SYMBOL_GPL(ufshcd_parse_dev_ref_clk_freq);
 
 static int ufshcd_set_dev_ref_clk(struct ufs_hba *hba)
 {
+	bool read_only = hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK;
 	int err;
 	u32 ref_clk;
 	u32 freq = hba->dev_ref_clk_freq;
+
+	if (read_only && freq >= ARRAY_SIZE(ufs_ref_clk_freqs) - 1) {
+		dev_err(hba->dev, "cannot validate bRefClkFreq without a valid host reference clock\n");
+		return -EINVAL;
+	}
 
 	err = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
 			QUERY_ATTR_IDN_REF_CLK_FREQ, 0, 0, &ref_clk);
@@ -9179,6 +9242,17 @@ static int ufshcd_set_dev_ref_clk(struct ufs_hba *hba)
 		dev_err(hba->dev, "failed reading bRefClkFreq. err = %d\n",
 			err);
 		goto out;
+	}
+
+	if (read_only) {
+		dev_info(hba->dev, "bRefClkFreq=%#x, expected %#x (%lu Hz)\n",
+			 ref_clk, freq, ufs_ref_clk_freqs[freq].freq_hz);
+		if (ref_clk != freq) {
+			dev_err(hba->dev, "bRefClkFreq mismatch; leaving the device attribute unchanged\n");
+			return -EINVAL;
+		}
+
+		return 0;
 	}
 
 	if (ref_clk == freq)
@@ -9243,7 +9317,8 @@ static void ufshcd_set_timestamp_attr(struct ufs_hba *hba)
 	u64 ts_ns;
 	int err;
 
-	if (dev_info->wspecversion < 0x400 ||
+	if ((hba->quirks & UFSHCD_QUIRK_READ_ONLY) ||
+	    dev_info->wspecversion < 0x400 ||
 	    hba->dev_quirks & UFS_DEVICE_QUIRK_NO_TIMESTAMP_SUPPORT)
 		return;
 
@@ -9353,11 +9428,47 @@ err:
 	return ret;
 }
 
+static int ufshcd_setup_mcq_esi(struct ufs_hba *hba)
+{
+	void *group;
+	int ret;
+
+	if (!hba->vops || !hba->vops->config_esi)
+		return -EOPNOTSUPP;
+	if (hba->mcq_esi_res)
+		return ufshcd_mcq_vops_config_esi(hba);
+
+	group = devres_open_group(hba->dev, NULL, GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+
+	ret = ufshcd_mcq_vops_config_esi(hba);
+	if (ret) {
+		devres_release_group(hba->dev, group);
+		return ret;
+	}
+
+	devres_close_group(hba->dev, group);
+	hba->mcq_esi_res = group;
+	return 0;
+}
+
+static void ufshcd_release_mcq_esi(struct ufs_hba *hba)
+{
+	if (!hba->mcq_esi_res)
+		return;
+
+	ufshcd_rmwl(hba, ESI_ENABLE, 0, REG_UFS_MEM_CFG);
+	devres_release_group(hba->dev, hba->mcq_esi_res);
+	hba->mcq_esi_res = NULL;
+	hba->mcq_esi_enabled = false;
+}
+
 static void ufshcd_config_mcq(struct ufs_hba *hba)
 {
 	int ret;
 
-	ret = ufshcd_mcq_vops_config_esi(hba);
+	ret = ufshcd_setup_mcq_esi(hba);
 	hba->mcq_esi_enabled = !ret;
 	dev_info(hba->dev, "ESI %sconfigured\n", ret ? "is not " : "");
 
@@ -9398,6 +9509,12 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 {
 	int ret;
 
+	if (hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK) {
+		ret = ufshcd_set_dev_ref_clk(hba);
+		if (ret)
+			return ret;
+	}
+
 	ufshcd_tune_unipro_params(hba);
 
 	/* UFS device is also active now */
@@ -9419,7 +9536,8 @@ static int ufshcd_post_device_init(struct ufs_hba *hba)
 	 * Set the right value to bRefClkFreq in LS_MODE before attempting to
 	 * switch to HS gears.
 	 */
-	if (ufshcd_get_op_mode(hba) == LS_MODE &&
+	if (!(hba->quirks & UFSHCD_QUIRK_READ_ONLY_REF_CLK) &&
+	    ufshcd_get_op_mode(hba) == LS_MODE &&
 	    hba->dev_ref_clk_freq != REF_CLK_FREQ_INVAL)
 		ufshcd_set_dev_ref_clk(hba);
 
@@ -9443,7 +9561,7 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 
-	ret = ufshcd_link_startup(hba);
+	ret = ufshcd_link_startup(hba, true);
 	if (ret)
 		return ret;
 
@@ -9978,7 +10096,7 @@ static int ufshcd_variant_hba_init(struct ufs_hba *hba)
 	return err;
 }
 
-static int ufshcd_hba_init(struct ufs_hba *hba)
+static int ufshcd_hba_init(struct ufs_hba *hba, bool link_only)
 {
 	int err;
 
@@ -10020,8 +10138,10 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
 	if (err)
 		goto out_disable_vreg;
 
-	ufs_debugfs_hba_init(hba);
-	ufs_fault_inject_hba_init(hba);
+	if (!link_only) {
+		ufs_debugfs_hba_init(hba);
+		ufs_fault_inject_hba_init(hba);
+	}
 
 	hba->is_powered = true;
 	goto out;
@@ -10911,6 +11031,21 @@ static void ufshcd_wl_shutdown(struct scsi_device *sdev)
 	hba->is_powered = false;
 }
 
+static void ufshcd_free_tmf_queue(struct ufs_hba *hba)
+{
+	blk_mq_destroy_queue(hba->tmf_queue);
+	blk_put_queue(hba->tmf_queue);
+	blk_mq_free_tag_set(&hba->tmf_tag_set);
+}
+
+static void ufshcd_remove_scsi_host(struct ufs_hba *hba)
+{
+	if (hba->scsi_host_added) {
+		scsi_remove_host(hba->host);
+		hba->scsi_host_added = false;
+	}
+}
+
 /**
  * ufshcd_remove - de-allocate SCSI host and host memory space
  *		data structure memory
@@ -10925,14 +11060,12 @@ void ufshcd_remove(struct ufs_hba *hba)
 	ufs_rpmb_remove(hba);
 	ufs_sysfs_remove_nodes(hba->dev);
 	cancel_delayed_work_sync(&hba->ufs_rtc_update_work);
-	blk_mq_destroy_queue(hba->tmf_queue);
-	blk_put_queue(hba->tmf_queue);
-	blk_mq_free_tag_set(&hba->tmf_tag_set);
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_free_tmf_queue(hba);
+	ufshcd_remove_scsi_host(hba);
 	/* disable interrupts */
 	ufshcd_disable_intr(hba, hba->intr_mask);
 	ufshcd_hba_stop(hba);
+	ufshcd_release_mcq_esi(hba);
 	ufshcd_hba_exit(hba);
 }
 EXPORT_SYMBOL_GPL(ufshcd_remove);
@@ -11141,21 +11274,48 @@ free_tmf_tag_set:
 	blk_mq_free_tag_set(&hba->tmf_tag_set);
 
 remove_scsi_host:
-	if (hba->scsi_host_added)
-		scsi_remove_host(hba->host);
+	ufshcd_remove_scsi_host(hba);
 
 	return err;
 }
 
+static void ufshcd_abort_init(struct ufs_hba *hba)
+{
+	bool scan_pending = hba->scsi_host_added;
+
+	/* Prevent recovery and clock gating while the failed probe unwinds. */
+	scoped_guard(spinlock_irq, hba->host->host_lock)
+		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	disable_work_sync(&hba->eh_work);
+	disable_work_sync(&hba->eeh_work);
+
+	ufshcd_hold(hba);
+	ufshcd_writel(hba, 0, REG_INTERRUPT_ENABLE);
+	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+	ufshcd_hba_stop(hba);
+	devm_free_irq(hba->dev, hba->irq, hba);
+	hba->is_irq_enabled = false;
+	ufshcd_release_mcq_esi(hba);
+	ufshcd_release(hba);
+
+	if (scan_pending) {
+		ufshcd_remove_scsi_host(hba);
+		ufshcd_free_tmf_queue(hba);
+		pm_runtime_put_noidle(hba->dev);
+	}
+}
+
 /**
- * ufshcd_init - Driver initialization routine
+ * ufshcd_init_common - Driver initialization routine
  * @hba: per-adapter instance
  * @mmio_base: base register address
  * @irq: Interrupt line of device
+ * @link_only: Test the UIC link and release the HBA without registering storage
  *
  * Return: 0 on success; < 0 on failure.
  */
-int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+static int ufshcd_init_common(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq,
+			      bool link_only)
 {
 	int err;
 	struct Scsi_Host *host = hba->host;
@@ -11210,12 +11370,12 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	 */
 	hba->vcc_off_delay_us = 2000;
 
-	err = ufshcd_hba_init(hba);
+	err = ufshcd_hba_init(hba, link_only);
 	if (err)
 		goto out_error;
 
 	/* Read capabilities registers */
-	err = ufshcd_hba_capabilities(hba);
+	err = ufshcd_hba_capabilities(hba, link_only);
 	if (err)
 		goto out_disable;
 
@@ -11231,15 +11391,14 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		goto out_disable;
 	}
 
-	/* Allocate memory for host memory space */
-	err = ufshcd_memory_alloc(hba);
-	if (err) {
-		dev_err(hba->dev, "Memory allocation failed\n");
-		goto out_disable;
+	if (!link_only) {
+		err = ufshcd_memory_alloc(hba);
+		if (err) {
+			dev_err(hba->dev, "Memory allocation failed\n");
+			goto out_disable;
+		}
+		ufshcd_host_memory_configure(hba);
 	}
-
-	/* Configure LRB */
-	ufshcd_host_memory_configure(hba);
 
 	host->can_queue = hba->nutrs - UFSHCD_NUM_RESERVED;
 	/*
@@ -11315,9 +11474,10 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	}
 
 	/* Reset the attached device */
-	ufshcd_device_reset(hba);
-
-	ufshcd_init_crypto(hba);
+	if (!link_only) {
+		ufshcd_device_reset(hba);
+		ufshcd_init_crypto(hba);
+	}
 
 	/* Host controller enable */
 	err = ufshcd_hba_enable(hba);
@@ -11325,7 +11485,14 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		dev_err(hba->dev, "Host controller enable failed\n");
 		ufshcd_print_evt_hist(hba);
 		ufshcd_print_host_state(hba);
-		goto out_disable;
+		goto out_abort_init;
+	}
+
+	if (link_only) {
+		ufshcd_set_ufs_dev_active(hba);
+		hba->ufshcd_state = UFSHCD_STATE_RESET;
+		err = ufshcd_link_startup(hba, false);
+		goto out_abort_init;
 	}
 
 	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work, ufshcd_rpm_dev_flush_recheck_work);
@@ -11339,7 +11506,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
@@ -11357,9 +11524,9 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 
-	err = ufshcd_link_startup(hba);
+	err = ufshcd_link_startup(hba, true);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11376,23 +11543,23 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	err = ufshcd_post_device_init(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
 	if (err)
-		goto out_disable;
+		goto out_abort_init;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	hba->dme_qos_sysfs_handle = sysfs_get_dirent(hba->dev->kobj.sd,
@@ -11412,13 +11579,34 @@ initialized:
 		ufshcd_pm_qos_init(hba);
 	return 0;
 
+out_abort_init:
+	ufshcd_abort_init(hba);
 out_disable:
-	hba->is_irq_enabled = false;
 	ufshcd_hba_exit(hba);
 out_error:
 	return err > 0 ? -EIO : err;
 }
+
+int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+{
+	return ufshcd_init_common(hba, mmio_base, irq, false);
+}
 EXPORT_SYMBOL_GPL(ufshcd_init);
+
+/**
+ * ufshcd_probe_link - Run a synchronous UIC link test
+ * @hba: Allocated host with powered suppliers
+ * @mmio_base: HCI register base
+ * @irq: HCI interrupt
+ *
+ * Release the controller and its IRQ before returning. No transfer queues
+ * or SCSI host are started. The caller owns the platform resource lifetime.
+ */
+int ufshcd_probe_link(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+{
+	return ufshcd_init_common(hba, mmio_base, irq, true);
+}
+EXPORT_SYMBOL_GPL(ufshcd_probe_link);
 
 void ufshcd_resume_complete(struct device *dev)
 {

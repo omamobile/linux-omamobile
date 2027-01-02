@@ -385,6 +385,8 @@ struct ufshcd_tx_eq_params {
  *                     variant specific Uni-Pro initialization.
  * @link_startup_notify: called before and after Link startup is carried out
  *                       to allow variant specific Uni-Pro initialization.
+ * @prepare_link_startup: called before each link startup command. An error
+ *                        aborts the current link startup without issuing it.
  * @negotiate_pwr_mode: called to negotiate power mode.
  * @pwr_change_notify: called before and after a power mode change
  *			is carried out to allow vendor spesific capabilities
@@ -435,6 +437,7 @@ struct ufs_hba_variant_ops {
 				     enum ufs_notify_change_status);
 	int	(*link_startup_notify)(struct ufs_hba *,
 				       enum ufs_notify_change_status);
+	int	(*prepare_link_startup)(struct ufs_hba *hba);
 	int	(*negotiate_pwr_mode)(struct ufs_hba *hba,
 				      const struct ufs_pa_layer_attr *desired_pwr_mode,
 				      struct ufs_pa_layer_attr *final_params);
@@ -817,6 +820,12 @@ enum ufshcd_quirks {
 	 * allowed by M-PHY spec ver 6.0.
 	 */
 	UFSHCD_QUIRK_EXTENDED_TX_EQTR_ADAPT_LENGTH_L0L1L2L3	= 1 << 28,
+
+	/* Verify bRefClkFreq against the host clock without changing it. */
+	UFSHCD_QUIRK_READ_ONLY_REF_CLK				= 1 << 29,
+
+	/* Enforce read-only block devices and reject mutating SCSI/UFS writes. */
+	UFSHCD_QUIRK_READ_ONLY					= 1 << 30,
 };
 
 enum ufshcd_caps {
@@ -1070,6 +1079,7 @@ enum ufshcd_mcq_opr {
  * @lsdb_sup: LSDBS capability
  * @mcq_enabled: is mcq ready to accept requests
  * @mcq_esi_enabled: is mcq ESI configured
+ * @mcq_esi_res: devres group owning variant completion interrupts
  * @mcq_base: Multi circular queue registers base address
  * @uhq: array of supported hardware queues
  * @mcq_opr: MCQ operation and runtime registers
@@ -1255,6 +1265,7 @@ struct ufs_hba {
 	bool lsdb_sup;
 	bool mcq_enabled;
 	bool mcq_esi_enabled;
+	void *mcq_esi_res;
 	void __iomem *mcq_base;
 	struct ufs_hw_queue *uhq;
 	struct ufshcd_mcq_opr_info_t mcq_opr[OPR_MAX];
@@ -1492,6 +1503,7 @@ void ufshcd_disable_irq(struct ufs_hba *hba);
 int ufshcd_alloc_host(struct device *, struct ufs_hba **);
 int ufshcd_hba_enable(struct ufs_hba *hba);
 int ufshcd_init(struct ufs_hba *, void __iomem *, unsigned int);
+int ufshcd_probe_link(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq);
 int ufshcd_link_recovery(struct ufs_hba *hba);
 int ufshcd_make_hba_operational(struct ufs_hba *hba);
 void ufshcd_remove(struct ufs_hba *);

@@ -1356,7 +1356,8 @@ static void ucsi_partner_change(struct ucsi_connector *con)
 			typec_set_mode(con->port, TYPEC_MODE_AUDIO);
 			break;
 		default:
-			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB))
+			if (UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
+			    !UCSI_CONSTAT(con, PARTNER_FLAG_ALT_MODE))
 				typec_set_mode(con->port, TYPEC_STATE_USB);
 		}
 
@@ -1449,6 +1450,7 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 	struct ucsi *ucsi = con->ucsi;
 	u8 curr_scale, volt_scale;
 	enum typec_role role, prev_role;
+	bool replaced = false;
 	u16 change;
 	int ret;
 	u32 val;
@@ -1498,6 +1500,15 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 	 */
 	if ((change & UCSI_CONSTAT_CONNECT_CHANGE) ||
 	    !!UCSI_CONSTAT(con, CONNECTED) != !!con->partner) {
+		/*
+		 * A disconnect and the next connect can be merged as well. The
+		 * registered partner is then the previous one.
+		 */
+		if (UCSI_CONSTAT(con, CONNECTED) && con->partner) {
+			ucsi_unregister_partner(con);
+			replaced = true;
+		}
+
 		typec_set_pwr_role(con->port, role);
 		ucsi_port_psy_changed(con);
 		ucsi_partner_change(con);
@@ -1520,7 +1531,9 @@ static void ucsi_handle_connector_change(struct work_struct *work)
 		}
 	}
 
-	if (change & (UCSI_CONSTAT_POWER_OPMODE_CHANGE | UCSI_CONSTAT_POWER_LEVEL_CHANGE))
+	/* A replaced partner needs its PDOs and alternate modes read again */
+	if (replaced ||
+	    (change & (UCSI_CONSTAT_POWER_OPMODE_CHANGE | UCSI_CONSTAT_POWER_LEVEL_CHANGE)))
 		ucsi_pwr_opmode_change(con);
 
 	if (con->partner && (change & UCSI_CONSTAT_PARTNER_CHANGE)) {

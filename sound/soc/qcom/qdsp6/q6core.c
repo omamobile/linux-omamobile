@@ -269,6 +269,7 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 			ainfo->api_version = info->api_version;
 			ainfo->api_branch_version = info->api_branch_version;
+			ainfo->is_fwk_version = true;
 			ret = 0;
 			break;
 		}
@@ -282,6 +283,7 @@ int q6core_get_svc_api_info(int svc_id, struct q6core_svc_api_info *ainfo)
 
 			ainfo->api_version = info->version;
 			ainfo->api_branch_version = 0;
+			ainfo->is_fwk_version = false;
 			ret = 0;
 			break;
 		}

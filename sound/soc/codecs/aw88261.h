@@ -258,6 +258,8 @@
 
 #define AW88261_CTL_MAX_VOL		(AW88261_MUTE_VOL / 2)
 #define AW88261_CTL_DEFAULT_VOL		(AW88261_CTL_MAX_VOL / 2)
+/* Default software ceiling for the PCM Playback Volume control (5 dB headroom). */
+#define AW88261_SAFE_MAX_VOL		340
 
 #define AW88261_I2STXEN_START_BIT	(6)
 #define AW88261_I2STXEN_BITS_LEN	(1)
@@ -530,6 +532,8 @@
 
 #define AW88261_DEV_DEFAULT_CH		(0)
 #define AW88261_ACF_FILE		"aw88261_acf.bin"
+/* Same AW88261 ACF v1 container as downstream aw882xx, different file name. */
+#define AW882XX_ACF_FILE		"aw882xx_acf.bin"
 #define AW88261_DEV_SYSST_CHECK_MAX	(10)
 #define AW88261_SOFT_RESET_VALUE	(0x55aa)
 #define AW88261_REG_TO_DB		(0x3f)
@@ -607,6 +611,7 @@ struct aw88261 {
 	unsigned int rxr_slotvld_mask;
 
 	bool phase_sync;
+	bool legacy_compat;
 };
 
 #endif

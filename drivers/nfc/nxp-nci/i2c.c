@@ -353,8 +353,9 @@ static void nxp_nci_i2c_remove(struct i2c_client *client)
 {
 	struct nxp_nci_i2c_phy *phy = i2c_get_clientdata(client);
 
-	nxp_nci_remove(phy->ndev);
+	/* Stop the threaded handler before nxp_nci_remove() frees phy->ndev. */
 	free_irq(client->irq, phy);
+	nxp_nci_remove(phy->ndev);
 }
 
 static const struct i2c_device_id nxp_nci_i2c_id_table[] = {
@@ -365,6 +366,7 @@ MODULE_DEVICE_TABLE(i2c, nxp_nci_i2c_id_table);
 
 static const struct of_device_id of_nxp_nci_i2c_match[] = {
 	{ .compatible = "nxp,nxp-nci-i2c" },
+	{ .compatible = "qcom,sn-nci" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, of_nxp_nci_i2c_match);

@@ -111,8 +111,14 @@ void mtk_afe_fe_shutdown(struct snd_pcm_substream *substream,
 	if (!memif->const_irq) {
 		mtk_dynamic_irq_release(afe, irq_id);
 		memif->irq_usage = -1;
-		memif->substream = NULL;
 	}
+
+	/*
+	 * Clear the stream pointer unconditionally: the IRQ handler must never
+	 * call snd_pcm_period_elapsed() on a freed substream after shutdown,
+	 * including for memifs that use a fixed (const) IRQ.
+	 */
+	memif->substream = NULL;
 }
 EXPORT_SYMBOL_GPL(mtk_afe_fe_shutdown);
 

@@ -40,6 +40,7 @@
 #include <linux/netlink.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeup.h>
+#include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
 #include <linux/skbuff.h>
 #include <linux/uaccess.h>
@@ -109,6 +110,8 @@ struct gfp {
 	unsigned int users;
 	bool irq_enabled;
 	bool powered;
+	bool removing;		/* teardown started, protected by lock */
+	refcount_t refs;	/* device plus open files */
 	int irq;
 };
 
@@ -138,16 +141,29 @@ static void gfp_nl_input(struct sk_buff *skb)
 	spin_unlock_bh(&gfp_nl_lock);
 }
 
+static void gfp_put(struct gfp *gfp)
+{
+	if (refcount_dec_and_test(&gfp->refs))
+		kfree(gfp);
+}
+
+static void gfp_dev_put(void *data)
+{
+	gfp_put(data);
+}
+
 static void gfp_nl_send(struct gfp *gfp, u8 event)
 {
 	struct nlmsghdr *nlh;
 	struct sk_buff *skb;
+	struct sock *nl_sk;
 	u32 portid;
 
 	spin_lock_bh(&gfp_nl_lock);
+	nl_sk = gfp->nl_sk;
 	portid = gfp->nl_portid;
 	spin_unlock_bh(&gfp_nl_lock);
-	if (!portid)
+	if (!nl_sk || !portid)
 		return;
 
 	skb = nlmsg_new(GFP_NETLINK_MSG_SIZE, GFP_KERNEL);
@@ -161,7 +177,7 @@ static void gfp_nl_send(struct gfp *gfp, u8 event)
 	memset(nlmsg_data(nlh), 0, GFP_NETLINK_MSG_SIZE);
 	*(u8 *)nlmsg_data(nlh) = event;
 
-	if (netlink_unicast(gfp->nl_sk, skb, portid, MSG_DONTWAIT) < 0)
+	if (netlink_unicast(nl_sk, skb, portid, MSG_DONTWAIT) < 0)
 		dev_dbg(gfp->dev, "netlink event %u not delivered\n", event);
 }
 
@@ -274,6 +290,10 @@ static long gfp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return -ENOTTY;
 
 	mutex_lock(&gfp->lock);
+	if (gfp->removing) {
+		ret = -ENODEV;
+		goto unlock;
+	}
 	switch (cmd) {
 	case GF_IOC_INIT:
 		if (copy_to_user(uarg, &proto, sizeof(proto)))
@@ -317,6 +337,7 @@ static long gfp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		ret = -ENOTTY;
 		break;
 	}
+unlock:
 	mutex_unlock(&gfp->lock);
 
 	return ret;
@@ -328,6 +349,10 @@ static int gfp_open(struct inode *inode, struct file *file)
 	int ret = 0;
 
 	mutex_lock(&gfp->lock);
+	if (gfp->removing) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (!gfp->users) {
 		ret = gfp_power_on(gfp);
 		if (ret)
@@ -335,6 +360,7 @@ static int gfp_open(struct inode *inode, struct file *file)
 		gfp_irq_enable(gfp, true);
 	}
 	gfp->users++;
+	refcount_inc(&gfp->refs);
 	/* every open resets the sensor, as the HAL expects */
 	gfp_reset(gfp, GFP_RESET_OPEN_MS);
 out:
@@ -346,13 +372,19 @@ out:
 static int gfp_release(struct inode *inode, struct file *file)
 {
 	struct gfp *gfp = container_of(file->private_data, struct gfp, misc);
+	bool had_user = false;
 
 	mutex_lock(&gfp->lock);
-	if (!--gfp->users) {
-		gfp_irq_enable(gfp, false);
-		gfp_power_off(gfp);
+	if (gfp->users) {
+		had_user = true;
+		if (!--gfp->users && !gfp->removing) {
+			gfp_irq_enable(gfp, false);
+			gfp_power_off(gfp);
+		}
 	}
 	mutex_unlock(&gfp->lock);
+	if (had_user)
+		gfp_put(gfp);
 
 	return 0;
 }
@@ -370,11 +402,30 @@ static const unsigned int gfp_keys[] = { KEY_HOME, KEY_POWER, KEY_CAMERA };
 static void gfp_nl_release(void *data)
 {
 	struct gfp *gfp = data;
+	struct sock *nl_sk;
+
+	/*
+	 * Stop the threaded handler before tearing its netlink target down.
+	 * Devres runs this action before devm_request_threaded_irq() frees the
+	 * IRQ, so a pending event could otherwise call gfp_nl_send() on the
+	 * released socket.  Mark the device removed so open files cannot
+	 * re-enable the IRQ after this point.
+	 */
+	mutex_lock(&gfp->lock);
+	gfp->removing = true;
+	gfp_irq_enable(gfp, false);
+	if (gfp->powered)
+		gfp_power_off(gfp);
+	mutex_unlock(&gfp->lock);
 
 	spin_lock_bh(&gfp_nl_lock);
-	gfp_dev = NULL;
+	if (gfp_dev == gfp)
+		gfp_dev = NULL;
+	nl_sk = gfp->nl_sk;
+	gfp->nl_sk = NULL;
+	gfp->nl_portid = 0;
 	spin_unlock_bh(&gfp_nl_lock);
-	netlink_kernel_release(gfp->nl_sk);
+	netlink_kernel_release(nl_sk);
 }
 
 static void gfp_misc_deregister(void *data)
@@ -393,11 +444,15 @@ static int gfp_probe(struct platform_device *pdev)
 	if (gfp_dev)
 		return dev_err_probe(dev, -EBUSY, "only one sensor is supported\n");
 
-	gfp = devm_kzalloc(dev, sizeof(*gfp), GFP_KERNEL);
+	gfp = kzalloc_obj(*gfp);
 	if (!gfp)
 		return -ENOMEM;
 	gfp->dev = dev;
 	mutex_init(&gfp->lock);
+	refcount_set(&gfp->refs, 1);
+	ret = devm_add_action_or_reset(dev, gfp_dev_put, gfp);
+	if (ret)
+		return ret;
 
 	/* Held in reset until the first open powers the sensor. */
 	gfp->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
@@ -479,8 +534,9 @@ static struct platform_driver gfp_driver = {
 		.name = "goodix-fp",
 		.of_match_table = gfp_of_match,
 		/*
-		 * An open /dev/goodix_fp pins the module but not the device;
-		 * unbinding under an open file would free its state.
+		 * Keep sysfs bind/unbind disabled.  Open files keep the driver
+		 * state alive until release, but they do not pin the device or
+		 * its devres-managed resources; sysfs unbind is not supported.
 		 */
 		.suppress_bind_attrs = true,
 	},

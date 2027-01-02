@@ -475,6 +475,12 @@
 	status = "okay";
 };
 
+&pmi8998_fg {
+	monitored-battery = <&battery>;
+
+	status = "okay";
+};
+
 &pm8998_gpios {
 	sw_ctrl_default: sw-ctrl-default-state {
 		pins = "gpio3";
